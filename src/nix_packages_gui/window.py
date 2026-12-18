@@ -8,13 +8,16 @@ from typing import Callable
 
 from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
-from . import APP_NAME
+from . import APP_NAME, images
 from .backends import (
     InstalledPackage,
     ProfileBackend,
     SystemBackend,
     current_system,
+    is_newer,
+    system_store_path,
 )
+from .appstream import CATEGORIES
 from .catalog import Catalog, Package, detect_channel
 from .operations import Operation, OperationQueue
 from .settings import Settings
@@ -26,6 +29,13 @@ FEATURED = [
     "vscodium", "kdePackages.kate", "telegram-desktop", "signal-desktop",
     "transmission_4-gtk", "steam", "discord", "spotify",
 ]
+
+CSS = """
+.category-tile { padding: 14px 16px; border-radius: 12px; }
+.screenshot { border-radius: 12px; }
+.badge { padding: 2px 8px; border-radius: 99px; font-weight: bold; }
+.badge.update { background: alpha(@accent_bg_color, 0.15); color: @accent_color; }
+"""
 
 TARGET_LABELS = {"profile": "Just for me", "system": "System-wide"}
 
@@ -60,12 +70,33 @@ def icon_name_for(pkg: Package | None, attr: str = "") -> str:
 
 
 def package_icon(pkg: Package | None, attr: str, size: int) -> Gtk.Widget:
-    """The app's icon if the icon theme has one, otherwise a coloured initial like Discover."""
+    """The app's icon: from Flathub's catalogue, else the icon theme, else a coloured initial."""
+    if pkg is not None and pkg.icon_url:
+        return AppIcon(pkg, size)
     name = icon_name_for(pkg, attr)
     if name != "package-x-generic":
         return Gtk.Image(icon_name=name, pixel_size=size)
     label = (pkg.display_name if pkg else attr.rsplit(".", 1)[-1]) or "?"
     return Adw.Avatar(size=size, text=label, show_initials=True)
+
+
+class AppIcon(Gtk.Stack):
+    """Shows a coloured initial at once, and swaps in the real icon when it has downloaded."""
+
+    def __init__(self, pkg: Package, size: int):
+        super().__init__(transition_type=Gtk.StackTransitionType.CROSSFADE, valign=Gtk.Align.CENTER)
+        self.size = size
+        self.add_named(Adw.Avatar(size=size, text=pkg.display_name or "?", show_initials=True), "placeholder")
+        images.shared().load(pkg.icon_url, self._loaded)
+
+    def _loaded(self, texture) -> None:
+        if texture is None:
+            return
+        image = Gtk.Image.new_from_paintable(texture)
+        image.set_pixel_size(self.size)
+        image.add_css_class("icon-dropshadow")
+        self.add_named(image, "icon")
+        self.set_visible_child_name("icon")
 
 
 def clear_box(box: Gtk.Widget) -> None:
@@ -93,13 +124,18 @@ class Window(Adw.ApplicationWindow):
         self.queue = OperationQueue()
         self.queue.connect("changed", self._on_queue_changed)
         self.queue.connect("finished", self._on_operation_finished)
+        self.queue.connect("progress", self._on_operation_progress)
 
         self.installed: dict[str, list[InstalledPackage]] = {}
+        self.known: dict[str, Package] = {}
+        self.updates: dict[tuple[str, str], str] = {}  # (source, attr) -> newer version
         self.profile_items: list[InstalledPackage] = []
         self.system_items: list[InstalledPackage] = []
         self.search_serial = 0
         self.detail_page: DetailPage | None = None
+        self.category_page: CategoryPage | None = None
 
+        self._load_css()
         self._build_ui()
         self._install_actions()
         self.reload_installed()
@@ -110,6 +146,13 @@ class Window(Adw.ApplicationWindow):
 
     # -- layout ---------------------------------------------------------------
 
+    def _load_css(self) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
     def _build_ui(self) -> None:
         self.toasts = Adw.ToastOverlay()
         self.nav = Adw.NavigationView()
@@ -118,7 +161,8 @@ class Window(Adw.ApplicationWindow):
 
         self.stack = Adw.ViewStack()
         self.stack.add_titled_with_icon(self._build_explore(), "explore", "Explore", "system-search-symbolic")
-        self.stack.add_titled_with_icon(self._build_installed(), "installed", "Installed", "emblem-ok-symbolic")
+        self.installed_view = self._build_installed()
+        self.stack.add_titled_with_icon(self.installed_view, "installed", "Installed", "emblem-ok-symbolic")
 
         header = Adw.HeaderBar()
         switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
@@ -222,10 +266,28 @@ class Window(Adw.ApplicationWindow):
         self.front_caption.add_css_class("dim-label")
         heading = Gtk.Label(label="Popular applications", xalign=0)
         heading.add_css_class("title-2")
+        # Categories, from Flathub's app catalogue
+        self.categories_heading = Gtk.Label(label="Categories", xalign=0)
+        self.categories_heading.add_css_class("title-2")
+        self.categories_box = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+            min_children_per_line=2, max_children_per_line=5,
+            column_spacing=12, row_spacing=12,
+        )
+        for key, label, icon, _fd in CATEGORIES:
+            content = Adw.ButtonContent(label=label, icon_name=icon, halign=Gtk.Align.START, can_shrink=True)
+            button = Gtk.Button(child=content)
+            button.add_css_class("category-tile")
+            button.connect("clicked", lambda _b, k=key, l=label: self.show_category(k, l))
+            self.categories_box.append(button)
+
         front = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         front.set_margin_start(12)
         front.set_margin_end(12)
         front.set_margin_bottom(24)
+        front.append(self.categories_heading)
+        front.append(self.categories_box)
+        heading.set_margin_top(12)
         front.append(heading)
         front.append(self.front_caption)
         front.append(self.featured_box)
@@ -294,7 +356,19 @@ class Window(Adw.ApplicationWindow):
         else:
             self.explore_stack.set_visible_child_name("front")
 
+    def show_category(self, key: str, label: str) -> None:
+        with self.catalog_lock:
+            apps = self.catalog.in_category(key)
+        page = CategoryPage(label, apps, self)
+        self.category_page = page
+        page.connect("hidden", lambda p: setattr(self, "category_page", None) if self.category_page is p else None)
+        self.nav.push(page)
+
     def _fill_featured(self) -> None:
+        with self.catalog_lock:
+            has_apps = self.catalog.app_count() > 0
+        self.categories_heading.set_visible(has_apps)
+        self.categories_box.set_visible(has_apps)
         clear_box(self.featured_box)
         for attr in FEATURED:
             with self.catalog_lock:
@@ -356,11 +430,16 @@ class Window(Adw.ApplicationWindow):
         self.show_details(row.package)
 
     def _refresh_result_states(self) -> None:
-        row = self.results_list.get_first_child()
-        while row is not None:
-            if isinstance(row, PackageRow):
-                row.set_state(self.install_state(row.package.attr))
-            row = row.get_next_sibling()
+        lists = [self.results_list]
+        if self.category_page is not None:
+            lists.append(self.category_page.list)
+        for listbox in lists:
+            row = listbox.get_first_child()
+            while row is not None:
+                if isinstance(row, PackageRow):
+                    op = self.queue.progress_for(row.package.attr)
+                    row.set_state(self.install_state(row.package.attr), op.progress if op else None)
+                row = row.get_next_sibling()
 
     # -- catalog ----------------------------------------------------------------
 
@@ -418,6 +497,7 @@ class Window(Adw.ApplicationWindow):
             description="Packages in your Nix profile. They are available to your user straight away.",
         )
         update_profile = Gtk.Button(label="Update all", valign=Gtk.Align.CENTER)
+        self.update_profile_button = update_profile
         update_profile.connect("clicked", lambda *_: self.upgrade("profile"))
         self.profile_group.set_header_suffix(update_profile)
         self.profile_rows: list[Gtk.Widget] = []
@@ -427,6 +507,7 @@ class Window(Adw.ApplicationWindow):
             description="Packages this app has added to your NixOS configuration.",
         )
         update_system = Gtk.Button(label="Update system", valign=Gtk.Align.CENTER)
+        self.update_system_button = update_system
         update_system.connect("clicked", lambda *_: self.upgrade("system"))
         self.system_group.set_header_suffix(update_system)
         self.system_rows: list[Gtk.Widget] = []
@@ -443,24 +524,47 @@ class Window(Adw.ApplicationWindow):
             profile = self.profile.list_installed()
             system = self.system.list_installed() if self.system_available else []
             imported = self.system.is_imported() if self.system_available else False
-            return profile, system, imported
+            # Look up each package in the catalog once, and find system packages' versions
+            # from the store path that provides their main program.
+            known: dict[str, Package] = {}
+            with self.catalog_lock:
+                if self.catalog.is_ready():
+                    for item in profile + system:
+                        if item.attr and item.attr not in known:
+                            pkg = self.catalog.get(item.attr)
+                            if pkg is not None:
+                                known[item.attr] = pkg
+            for item in system:
+                pkg = known.get(item.attr)
+                if pkg is not None and not item.store_paths:
+                    path = system_store_path(pkg.main_program)
+                    if path:
+                        item.store_paths = [path]
+            return profile, system, imported, known
 
         def done(result):
             if isinstance(result, Exception):
                 self.toast(f"Couldn’t read installed packages: {result}")
                 return
-            self.profile_items, self.system_items, self.system_imported = result
-            self.installed = {}
-            for item in self.profile_items + self.system_items:
-                if item.attr:
-                    self.installed.setdefault(item.attr, []).append(item)
-            self._fill_installed()
-            self._refresh_result_states()
-            self._update_banner()
-            if self.detail_page is not None:
-                self.detail_page.update_state()
+            self._apply_installed(result)
 
         run_in_thread(work, done)
+
+    def _apply_installed(self, result) -> None:
+        self.profile_items, self.system_items, self.system_imported, self.known = result
+        self.installed = {}
+        self.updates = {}
+        for item in self.profile_items + self.system_items:
+            if item.attr:
+                self.installed.setdefault(item.attr, []).append(item)
+                pkg = self.known.get(item.attr)
+                if pkg is not None and is_newer(pkg.version, item.version):
+                    self.updates[(item.source, item.attr)] = pkg.version
+        self._fill_installed()
+        self._refresh_result_states()
+        self._update_banner()
+        if self.detail_page is not None:
+            self.detail_page.update_state()
 
     def _fill_installed(self) -> None:
         for group, rows, items, empty in (
@@ -477,16 +581,37 @@ class Window(Adw.ApplicationWindow):
                 rows.append(row)
                 continue
             for item in sorted(items, key=lambda i: (i.attr or i.name).lower()):
-                with self.catalog_lock:
-                    pkg = self.catalog.get(item.attr) if item.attr and self.catalog.is_ready() else None
-                row = InstalledRow(item, pkg, self)
+                pkg = self.known.get(item.attr)
+                row = InstalledRow(item, pkg, self, self.updates.get((item.source, item.attr), ""))
                 group.add(row)
                 rows.append(row)
         self.system_group.set_visible(self.system_available)
+        for source, button, label in (
+            ("profile", self.update_profile_button, "Update all"),
+            ("system", self.update_system_button, "Update system"),
+        ):
+            count = sum(1 for (s, _a) in self.updates if s == source)
+            button.set_label(f"{label} ({count})" if count else label)
+            if count:
+                button.add_css_class("suggested-action")
+            else:
+                button.remove_css_class("suggested-action")
+        total = len(self.updates)
+        page = self.stack.get_page(self.installed_view)
+        page.set_needs_attention(total > 0)
+        page.set_badge_number(total)
 
+    def update_for(self, attr: str) -> tuple[str, str] | None:
+        """(source, new version) if an installed copy of ``attr`` has an update."""
+        for (source, a), version in self.updates.items():
+            if a == attr:
+                return source, version
+        return None
     def install_state(self, attr: str) -> str:
         if attr in self.queue.pending_attrs():
             return "working"
+        if self.update_for(attr):
+            return "update"
         return "installed" if attr in self.installed else ""
 
     def _update_banner(self) -> None:
@@ -558,12 +683,12 @@ class Window(Adw.ApplicationWindow):
     def _enqueue_install(self, pkg: Package, target: str) -> None:
         name = pkg.display_name
         if target == "system":
-            run = lambda on_line: self.system.install(pkg.attr, on_line)  # noqa: E731
+            run = lambda on_line, on_progress: self.system.install(pkg.attr, on_line, on_progress)  # noqa: E731
             title = f"Install {name} system-wide"
             done = f"Installed {name} system-wide"
         else:
-            run = lambda on_line: self.profile.install(  # noqa: E731
-                pkg.attr, on_line, allow_unfree=pkg.unfree, allow_insecure=pkg.insecure
+            run = lambda on_line, on_progress: self.profile.install(  # noqa: E731
+                pkg.attr, on_line, allow_unfree=pkg.unfree, allow_insecure=pkg.insecure, on_progress=on_progress
             )
             title = f"Install {name}"
             done = f"Installed {name}"
@@ -577,10 +702,10 @@ class Window(Adw.ApplicationWindow):
     def request_remove(self, item: InstalledPackage) -> None:
         name = item.attr or item.name
         if item.source == "system":
-            run = lambda on_line: self.system.remove(item.attr, on_line)  # noqa: E731
+            run = lambda on_line, on_progress: self.system.remove(item.attr, on_line, on_progress)  # noqa: E731
             title = f"Remove {name} from the system"
         else:
-            run = lambda on_line: self.profile.remove(item.name, on_line)  # noqa: E731
+            run = lambda on_line, on_progress: self.profile.remove(item.name, on_line, on_progress)  # noqa: E731
             title = f"Remove {name}"
         self.queue.add(Operation(title=title, run=run, attr=item.attr, done_message=f"Removed {name}",
                                  failed_message=f"Couldn’t remove {name}"))
@@ -612,19 +737,51 @@ class Window(Adw.ApplicationWindow):
                 return info
         return None
 
+    def request_update(self, item: InstalledPackage) -> None:
+        """Update one package. System packages can only be updated with the whole system."""
+        if item.source == "system":
+            self.upgrade("system")
+            return
+        pkg = self.known.get(item.attr)
+        name = pkg.display_name if pkg else (item.attr or item.name)
+        self.queue.add(Operation(
+            title=f"Update {name}",
+            run=lambda on_line, on_progress: self.profile.upgrade(item.name, on_line, on_progress),
+            attr=item.attr, done_message=f"Updated {name}", failed_message=f"Couldn’t update {name}",
+        ))
+        self._refresh_result_states()
+        if self.detail_page is not None:
+            self.detail_page.update_state()
+
     def upgrade(self, target: str) -> None:
         if target == "system":
-            self.queue.add(Operation(title="Update the system", run=self.system.upgrade_all))
+            self.queue.add(Operation(title="Update the system", run=self.system.upgrade_all,
+                                     done_message="System updated", failed_message="Couldn’t update the system"))
         else:
-            self.queue.add(Operation(title="Update your packages", run=self.profile.upgrade_all))
+            self.queue.add(Operation(title="Update your packages", run=self.profile.upgrade_all,
+                                     done_message="Your packages are up to date", failed_message="Couldn’t update your packages"))
         self.toast("Updating…")
 
     def _on_queue_changed(self, queue) -> None:
         busy = queue.busy
         self.activity_button.set_visible(bool(queue.operations))
         self.activity_spinner.set_visible(busy)
-        running = next((o for o in queue.operations if o.status == "running"), None)
-        self.activity_label.set_label(running.title + "…" if running else "Activity")
+        self._update_activity_label()
+
+    def _update_activity_label(self) -> None:
+        running = next((o for o in self.queue.operations if o.status == "running"), None)
+        if running is None:
+            self.activity_label.set_label("Activity")
+        elif running.progress is not None:
+            self.activity_label.set_label(f"{running.title}… {int(running.progress * 100)}%")
+        else:
+            self.activity_label.set_label(running.title + "…")
+
+    def _on_operation_progress(self, _queue, op: Operation) -> None:
+        self._update_activity_label()
+        self._refresh_result_states()
+        if self.detail_page is not None and self.detail_page.package.attr == op.attr:
+            self.detail_page.show_progress(op)
 
     def _on_operation_finished(self, _queue, op: Operation) -> None:
         if op.status == "done":
@@ -676,7 +833,7 @@ class FeaturedCard(Gtk.FlowBoxChild):
         name = Gtk.Label(label=pkg.display_name, xalign=0, ellipsize=Pango.EllipsizeMode.END)
         name.add_css_class("heading")
         desc = Gtk.Label(
-            label=pkg.description or pkg.attr, xalign=0, wrap=True, lines=2,
+            label=pkg.summary or pkg.attr, xalign=0, wrap=True, lines=2,
             ellipsize=Pango.EllipsizeMode.END, max_width_chars=28,
         )
         desc.add_css_class("dim-label")
@@ -701,8 +858,8 @@ class PackageRow(Adw.ActionRow):
         super().__init__(activatable=True, use_markup=False)
         self.package = pkg
         self.set_title(pkg.display_name)
-        subtitle = pkg.description or "No description"
-        if pkg.attr != pkg.pname:
+        subtitle = pkg.summary or "No description"
+        if pkg.attr.lower() != pkg.display_name.lower():
             subtitle = f"{subtitle}  ·  {pkg.attr}"
         self.set_subtitle(subtitle)
         self.set_subtitle_lines(2)
@@ -717,14 +874,18 @@ class PackageRow(Adw.ActionRow):
         self.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
         self.set_state(state)
 
-    def set_state(self, state: str) -> None:
-        self.badge.remove_css_class("success")
-        self.badge.remove_css_class("accent")
+    def set_state(self, state: str, progress: float | None = None) -> None:
+        for css in ("success", "accent", "badge", "update"):
+            self.badge.remove_css_class(css)
         if state == "installed":
             self.badge.set_label("Installed")
             self.badge.add_css_class("success")
+        elif state == "update":
+            self.badge.set_label("Update available")
+            self.badge.add_css_class("badge")
+            self.badge.add_css_class("update")
         elif state == "working":
-            self.badge.set_label("Working…")
+            self.badge.set_label(f"{int(progress * 100)}%" if progress is not None else "Working…")
             self.badge.add_css_class("accent")
         elif self.package.broken:
             self.badge.set_label("Broken")
@@ -734,20 +895,28 @@ class PackageRow(Adw.ActionRow):
 
 
 class InstalledRow(Adw.ActionRow):
-    def __init__(self, item: InstalledPackage, pkg: Package | None, window: Window):
+    def __init__(self, item: InstalledPackage, pkg: Package | None, window: Window, update: str = ""):
         super().__init__(use_markup=False)
         self.item = item
         self.package = pkg
         self.set_title(pkg.display_name if pkg else (item.attr or item.name))
         parts = []
-        if item.version:
+        if item.version and update:
+            parts.append(f"{item.version} → {update} available")
+        elif item.version:
             parts.append(item.version)
-        if pkg and pkg.description:
-            parts.append(pkg.description)
+        if pkg and pkg.summary:
+            parts.append(pkg.summary)
         elif item.attr and item.attr != item.name:
             parts.append(item.attr)
         self.set_subtitle("  ·  ".join(parts))
         self.add_prefix(package_icon(pkg, item.attr or item.name, 32))
+        if update:
+            if item.source == "profile":
+                update_button = Gtk.Button(label="Update", valign=Gtk.Align.CENTER)
+                update_button.add_css_class("suggested-action")
+                update_button.connect("clicked", lambda *_: window.request_update(item))
+                self.add_suffix(update_button)
         remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove")
         remove.add_css_class("flat")
         app = window.find_app(pkg)
@@ -764,6 +933,78 @@ class InstalledRow(Adw.ActionRow):
             self.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
 
 
+class Screenshots(Gtk.Box):
+    """A swipeable carousel of screenshots that load in the background."""
+
+    def __init__(self, urls: list[str]):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.carousel = Adw.Carousel(allow_scroll_wheel=False, spacing=12, height_request=320)
+        for url in urls:
+            frame = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, hexpand=True)
+            frame.add_named(Adw.Spinner(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER), "loading")
+            self.carousel.append(frame)
+            images.shared().load(url, lambda texture, f=frame: self._loaded(f, texture))
+        dots = Adw.CarouselIndicatorDots(carousel=self.carousel)
+        nav = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        if len(urls) > 1:
+            back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Previous screenshot")
+            fwd = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Next screenshot")
+            for b in (back, fwd):
+                b.add_css_class("flat")
+                b.add_css_class("circular")
+            back.connect("clicked", lambda *_: self._step(-1))
+            fwd.connect("clicked", lambda *_: self._step(1))
+            nav.append(back)
+            nav.append(dots)
+            nav.append(fwd)
+        self.append(self.carousel)
+        self.append(nav)
+
+    def _step(self, delta: int) -> None:
+        n = self.carousel.get_n_pages()
+        target = (round(self.carousel.get_position()) + delta) % n
+        self.carousel.scroll_to(self.carousel.get_nth_page(target), True)
+
+    @staticmethod
+    def _loaded(frame: Gtk.Stack, texture) -> None:
+        if texture is None:
+            label = Gtk.Label(label="Screenshot unavailable")
+            label.add_css_class("dim-label")
+            frame.add_named(label, "image")
+        else:
+            picture = Gtk.Picture(paintable=texture, content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True)
+            picture.add_css_class("screenshot")
+            picture.update_property([Gtk.AccessibleProperty.LABEL], ["Screenshot"])
+            frame.add_named(picture, "image")
+        frame.set_visible_child_name("image")
+
+
+class CategoryPage(Adw.NavigationPage):
+    """All known desktop apps in one category."""
+
+    def __init__(self, label: str, packages: list[Package], window: Window):
+        super().__init__(title=label, tag="category")
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.list.add_css_class("boxed-list")
+        self.list.connect("row-activated", lambda _l, row: window.show_details(row.package))
+        for pkg in packages:
+            self.list.append(PackageRow(pkg, window.install_state(pkg.attr)))
+        caption = Gtk.Label(label=f"{len(packages)} apps", xalign=0)
+        caption.add_css_class("dim-label")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(12)
+        box.append(caption)
+        box.append(self.list)
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        content = Gtk.ScrolledWindow(child=Adw.Clamp(maximum_size=900, child=box), hscrollbar_policy=Gtk.PolicyType.NEVER)
+        if not packages:
+            content = Adw.StatusPage(icon_name="system-search-symbolic", title="No apps here yet")
+        toolbar.set_content(content)
+        self.set_child(toolbar)
+
+
 class DetailPage(Adw.NavigationPage):
     def __init__(self, pkg: Package, window: Window):
         super().__init__(title=pkg.display_name, tag=f"details:{pkg.attr}")
@@ -774,7 +1015,7 @@ class DetailPage(Adw.NavigationPage):
         icon.set_valign(Gtk.Align.START)
         name = Gtk.Label(label=pkg.display_name, xalign=0, wrap=True)
         name.add_css_class("title-1")
-        summary = Gtk.Label(label=pkg.description or "No description", xalign=0, wrap=True)
+        summary = Gtk.Label(label=pkg.summary or "No description", xalign=0, wrap=True)
         summary.add_css_class("title-4")
         version = Gtk.Label(label=f"Version {pkg.version}" if pkg.version else pkg.attr, xalign=0)
         version.add_css_class("dim-label")
@@ -798,7 +1039,11 @@ class DetailPage(Adw.NavigationPage):
         self.open_button.add_css_class("pill")
         self.open_button.add_css_class("suggested-action")
         self.open_button.connect("clicked", self._on_open)
+        self.update_button = Gtk.Button(label="Update", valign=Gtk.Align.CENTER, visible=False)
+        self.update_button.add_css_class("pill")
+        self.update_button.connect("clicked", self._on_update)
         controls = Adw.WrapBox(child_spacing=12, line_spacing=8)  # wraps on narrow screens
+        controls.append(self.update_button)
         controls.append(self.open_button)
         controls.append(self.action_button)
         controls.append(self.target)
@@ -809,6 +1054,8 @@ class DetailPage(Adw.NavigationPage):
         text.append(summary)
         text.append(version)
         text.append(controls)
+        self.progress_bar = Gtk.ProgressBar(visible=False, show_text=True, margin_top=4)
+        text.append(self.progress_bar)
         text.append(self.where_label)
 
         top = Gtk.Box(spacing=24)
@@ -831,9 +1078,16 @@ class DetailPage(Adw.NavigationPage):
                 label.add_css_class(css)
                 content.append(label)
 
+        if pkg.screenshots:
+            content.append(Screenshots(pkg.screenshots))
+
         if pkg.about:
             about = Gtk.Label(label=pkg.about, xalign=0, wrap=True, selectable=True)
             content.append(about)
+        elif pkg.app_summary and pkg.description and pkg.description.lower() not in (
+            pkg.app_summary.lower(), pkg.display_name.lower()
+        ):
+            content.append(Gtk.Label(label=pkg.description, xalign=0, wrap=True, selectable=True))
 
         info = Adw.PreferencesGroup(title="Details")
         self._info_row(info, "Attribute", pkg.attr, copy=True)
@@ -905,6 +1159,16 @@ class DetailPage(Adw.NavigationPage):
         self.action_button.set_sensitive(not working)
         self.progress_button.set_visible(working)
         self.open_button.set_visible(not working and self.window.find_app(self.package) is not None)
+        update = None if working else self.window.update_for(attr)
+        self.update_button.set_visible(update is not None)
+        if update is not None:
+            self.update_button.set_label(f"Update to {update[1]}")
+            self.update_button.add_css_class("suggested-action")
+            self.open_button.remove_css_class("suggested-action")
+        op = self.window.queue.progress_for(attr) if working else None
+        self.progress_bar.set_visible(op is not None)
+        if op is not None:
+            self.show_progress(op)
         if working:
             self.action_button.set_label("Working…")
             self.target.set_visible(False)
@@ -923,6 +1187,25 @@ class DetailPage(Adw.NavigationPage):
                 self.where_label.set_label("Adds it to your NixOS configuration and rebuilds. Needs your password.")
             else:
                 self.where_label.set_label("Installs it into your own Nix profile. No password needed.")
+
+    def show_progress(self, op: Operation) -> None:
+        self.progress_bar.set_visible(True)
+        if op.status == "queued":
+            self.progress_bar.set_fraction(0)
+            self.progress_bar.set_text("Waiting for other changes to finish")
+        elif op.progress is None:
+            self.progress_bar.pulse()
+            self.progress_bar.set_text(op.progress_text or "Preparing…")
+        else:
+            self.progress_bar.set_fraction(op.progress)
+            detail = f" · {op.progress_text}" if op.progress_text else ""
+            self.progress_bar.set_text(f"{int(op.progress * 100)}%{detail}")
+
+    def _on_update(self, *_):
+        for item in self.window.installed.get(self.package.attr, []):
+            if self.window.updates.get((item.source, item.attr)):
+                self.window.request_update(item)
+                return
 
     def _on_open(self, *_):
         app = self.window.find_app(self.package)

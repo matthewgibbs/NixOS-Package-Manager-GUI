@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.14" origin="flathub">
+  <component type="desktop-application">
+    <id>org.mozilla.firefox</id>
+    <name>Firefox</name>
+    <name xml:lang="de">Firefox DE</name>
+    <summary>Fast, Private &amp; Safe Web Browser</summary>
+    <url type="homepage">https://www.mozilla.org/firefox/</url>
+    <icon type="cached" height="128" width="128">org.mozilla.firefox.png</icon>
+    <categories><category>Network</category><category>WebBrowser</category></categories>
+    <screenshots>
+      <screenshot>
+        <image type="source">https://dl.flathub.org/media/ff/2.png</image>
+      </screenshot>
+      <screenshot type="default">
+        <image type="thumbnail" width="224" height="126">https://dl.flathub.org/media/ff/1-224.png</image>
+        <image type="thumbnail" width="752" height="423">https://dl.flathub.org/media/ff/1-752.png</image>
+        <image type="source" width="1920" height="1080">https://dl.flathub.org/media/ff/1.png</image>
+      </screenshot>
+    </screenshots>
+  </component>
+  <component type="desktop-application">
+    <id>com.visualstudio.code</id>
+    <name>Visual Studio Code</name>
+    <summary>Code editing. Redefined.</summary>
+    <url type="homepage">https://code.visualstudio.com/</url>
+    <icon type="remote" width="128" height="128">https://example.org/code.png</icon>
+    <categories><category>Development</category><category>IDE</category></categories>
+  </component>
+  <component type="desktop-application">
+    <id>org.gnome.Calculator</id>
+    <name>Calculator</name>
+    <summary>Perform arithmetic</summary>
+    <url type="homepage">https://apps.gnome.org/</url>
+    <categories><category>Utility</category></categories>
+  </component>
+  <component type="desktop-application">
+    <id>org.gnome.Weather</id>
+    <name>Weather</name>
+    <url type="homepage">https://apps.gnome.org/</url>
+  </component>
+  <component type="runtime">
+    <id>org.freedesktop.Platform</id>
+    <name>Freedesktop Platform</name>
+  </component>
+</components>

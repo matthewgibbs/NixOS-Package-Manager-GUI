@@ -11,6 +11,11 @@ KDE Discover and GNOME Software. Built with Python, GTK 4 and libadwaita.
   official package list for your NixOS channel (`packages.json.br` from
   channels.nixos.org, about 10 MB) and indexes it locally. After that, searching
   more than 150,000 packages is instant and works offline.
+- **Real app icons, screenshots and categories.** nixpkgs has no app metadata
+  of its own, so the app borrows it from Flathub's public AppStream catalogue
+  and matches about 1,650 desktop apps to their nixpkgs packages by name and
+  homepage. The front page shows categories (Internet, Games, Graphics and so
+  on), and icons and screenshots download in the background and are cached.
 - **See the details.** Description, version, license, homepage, maintainers,
   the nixpkgs source file, and a ready-to-copy `nix run` command to try it first.
   Unfree, insecure, broken and unsupported packages are clearly flagged.
@@ -22,12 +27,27 @@ KDE Discover and GNOME Software. Built with Python, GTK 4 and libadwaita.
   put back automatically.
 - **Manage what is installed.** The Installed page lists both, with remove
   buttons, "Update all" (`nix profile upgrade --all`) and "Update system".
-- **Watch progress.** Installs run one at a time in the background; the
-  Activity button shows the full Nix output.
+  Packages with a newer version in the package list get an update badge and
+  their own Update button.
+- **Watch progress.** Installs run one at a time in the background, with a
+  percentage and download size read from Nix's machine-readable log
+  (`--log-format internal-json`). The Activity button shows the full output.
 
 | Search | Details |
 | --- | --- |
 | ![Search](docs/screenshots/search.png) | ![Details](docs/screenshots/details.png) |
+
+| Installed, with updates |
+| --- |
+| ![Installed](docs/screenshots/installed.png) |
+
+The app needs to reach `channels.nixos.org` (package list) and
+`dl.flathub.org` (icons, screenshots and categories). Without Flathub it
+still works, with coloured initials instead of icons and no categories.
+
+Update badges compare your installed version with the downloaded package
+list. If your system follows an older nixpkgs than the list, "Update" can
+leave a package where it is until your system's nixpkgs moves on.
 
 ## Install
 
@@ -98,6 +118,9 @@ in your configuration. For "just for me" installs the app sets
 | File | Purpose |
 | --- | --- |
 | `src/nix_packages_gui/catalog.py` | Downloads and streams `packages.json.br` into SQLite, and ranks search results |
+| `src/nix_packages_gui/appstream.py` | Reads Flathub's AppStream catalogue and matches apps to nixpkgs packages |
+| `src/nix_packages_gui/images.py` | Background download and disk cache for icons and screenshots |
+| `src/nix_packages_gui/progress.py` | Turns Nix's internal-json log into a progress percentage |
 | `src/nix_packages_gui/backends.py` | `nix profile` installs, and reading/writing the managed NixOS module |
 | `src/nix_packages_gui/helper.py` | The small root helper run through `pkexec`: writes the module, rebuilds, rolls back on failure |
 | `src/nix_packages_gui/window.py` | The GTK 4 / libadwaita interface |
