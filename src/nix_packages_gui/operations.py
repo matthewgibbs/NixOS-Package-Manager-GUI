@@ -9,19 +9,24 @@ from typing import Callable
 
 from gi.repository import GLib, GObject
 
-from .backends import LineCallback
+from .backends import LineCallback, ProgressCallback
 
 
 @dataclass
 class Operation:
     title: str
-    run: Callable[[LineCallback], int]
-    """Does the work, reporting output lines; returns an exit code."""
+    run: Callable[[LineCallback, ProgressCallback], int]
+    """Does the work, reporting output lines and progress; returns an exit code."""
     on_done: Callable[["Operation"], None] | None = None
     log: list[str] = field(default_factory=list)
     status: str = "queued"  # queued, running, done, failed
     started: float = 0.0
     attr: str = ""
+    progress: float | None = None
+    """0..1 when Nix has said how much work there is."""
+    progress_text: str = ""
+    done_message: str = ""
+    failed_message: str = ""
 
 
 class OperationQueue(GObject.Object):
@@ -30,6 +35,7 @@ class OperationQueue(GObject.Object):
     __gsignals__ = {
         "changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "line": (GObject.SignalFlags.RUN_FIRST, None, (object, str)),
+        "progress": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
         "finished": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
     }
 
@@ -68,8 +74,11 @@ class OperationQueue(GObject.Object):
         def on_line(line: str) -> None:
             GLib.idle_add(self._add_line, op, line)
 
+        def on_progress(fraction: float | None, text: str) -> None:
+            GLib.idle_add(self._set_progress, op, fraction, text)
+
         try:
-            code = op.run(on_line)
+            code = op.run(on_line, on_progress)
         except Exception as err:  # report anything, never kill the queue
             on_line(f"Error: {err}")
             code = 1
@@ -79,6 +88,18 @@ class OperationQueue(GObject.Object):
         op.log.append(line)
         self.emit("line", op, line)
         return False
+
+    def _set_progress(self, op: Operation, fraction: float | None, text: str) -> bool:
+        op.progress, op.progress_text = fraction, text
+        self.emit("progress", op)
+        return False
+
+    def progress_for(self, attr: str) -> Operation | None:
+        """The queued or running operation for a package, if there is one."""
+        for op in self.operations:
+            if op.attr == attr and op.status in ("queued", "running"):
+                return op
+        return None
 
     def _finish(self, op: Operation, code: int) -> bool:
         op.status = "done" if code == 0 else "failed"

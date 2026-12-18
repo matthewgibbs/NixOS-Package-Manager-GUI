@@ -17,6 +17,7 @@ the caller cannot inject Nix code or shell arguments.
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +27,23 @@ from pathlib import Path
 from .backends import MANAGED_FILE, is_valid_attr, render_module
 
 SYSTEM_PATH = "/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin"
+
+
+def _rebuild(*args: str) -> list[str]:
+    """nixos-rebuild, asking for machine-readable progress when it supports that.
+
+    The Python rewrite (the default from NixOS 25.11) passes --log-format on to
+    Nix, which lets the app show a percentage. The older shell script didn't.
+    """
+    argv = ["nixos-rebuild", *args]
+    path = shutil.which("nixos-rebuild", path=SYSTEM_PATH + ":" + os.environ.get("PATH", ""))
+    try:
+        legacy = path is not None and b"extraBuildFlags" in Path(path).resolve().read_bytes()
+    except OSError:
+        legacy = True
+    if path and not legacy:
+        argv += ["--log-format", "internal-json"]
+    return argv
 
 
 def _run(argv: list[str]) -> int:
@@ -87,7 +105,7 @@ def apply(attrs: list[str], managed_file: Path = MANAGED_FILE, rebuild: list[str
                 "-C", str(managed_file.parent), "add", "--intent-to-add", "--", managed_file.name,
             ])
 
-    code = _run(rebuild or ["nixos-rebuild", "switch"])
+    code = _run(rebuild or _rebuild("switch"))
     if code != 0:
         print("The rebuild failed, so the previous package list has been restored.", flush=True)
         if previous is None:
@@ -102,8 +120,8 @@ def upgrade(config_dir: Path = MANAGED_FILE.parent) -> int:
         code = _run(["nix", "--extra-experimental-features", "nix-command flakes", "flake", "update", "--flake", str(config_dir)])
         if code != 0:
             return code
-        return _run(["nixos-rebuild", "switch"])
-    return _run(["nixos-rebuild", "switch", "--upgrade"])
+        return _run(_rebuild("switch"))
+    return _run(_rebuild("switch", "--upgrade"))
 
 
 def main(argv: list[str] | None = None) -> int:

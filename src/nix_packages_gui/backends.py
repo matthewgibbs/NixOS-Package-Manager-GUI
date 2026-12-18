@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 LineCallback = Callable[[str], None]
+ProgressCallback = Callable[[float | None, str], None]
 
 # Attribute paths we accept: firefox, python313Packages.requests, kdePackages.kate,
 # _1password-gui. No quotes, spaces or other Nix syntax, so we can safely write them
@@ -64,12 +65,53 @@ class InstalledPackage:
         return ""
 
 
+def version_key(version: str) -> list[tuple[int, int | str]]:
+    """Sortable form of a version: numbers compare as numbers, "pre"/"rc" parts sort first."""
+    key: list[tuple[int, int | str]] = []
+    for part in re.findall(r"\d+|[A-Za-z]+", version):
+        if part.isdigit():
+            key.append((3, int(part)))
+        elif part.lower() in ("pre", "rc", "alpha", "beta", "a", "b", "unstable", "dev"):
+            key.append((0, part.lower()))
+        else:
+            key.append((2, part.lower()))
+    # The end of a version sorts after "rc" but before any further number: 1.0rc1 < 1.0 < 1.0.1
+    key.append((1, ""))
+    return key
+
+
+def is_newer(candidate: str, installed: str) -> bool:
+    """Whether ``candidate`` is a later version than ``installed``. Unknown versions never are."""
+    if not candidate or not installed or candidate == installed:
+        return False
+    return version_key(candidate) > version_key(installed)
+
+
+def system_store_path(program: str, sw_bin: str = "/run/current-system/sw/bin") -> str:
+    """The store path that provides ``program`` in the running system, if any."""
+    if not program or "/" in program:
+        return ""
+    path = os.path.realpath(os.path.join(sw_bin, program))
+    if not path.startswith("/nix/store/"):
+        return ""
+    return "/".join(path.split("/")[:4])
+
+
 def run_command(
     argv: Sequence[str],
     on_line: LineCallback | None = None,
     env: dict[str, str] | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> int:
-    """Run a command, passing each line of combined output to ``on_line``."""
+    """Run a command, passing each line of combined output to ``on_line``.
+
+    Lines in Nix's internal-json log format are decoded: readable text goes to
+    ``on_line`` and the overall progress to ``on_progress``.
+    """
+    from .progress import NixProgress
+
+    tracker = NixProgress()
+    last: tuple[int, str] | None = None
     full_env = dict(os.environ)
     if env:
         full_env.update(env)
@@ -92,8 +134,15 @@ def run_command(
         return 127
     assert proc.stdout is not None
     for line in proc.stdout:
-        if on_line:
-            on_line(line.rstrip("\n"))
+        text = tracker.feed(line.rstrip("\n"))
+        if text is not None and on_line:
+            on_line(text)
+        if on_progress and line.startswith("@nix "):
+            fraction = tracker.fraction
+            state = (-1 if fraction is None else int(fraction * 100), tracker.text)
+            if state != last:  # only report visible changes
+                last = state
+                on_progress(fraction, tracker.text)
     return proc.wait()
 
 
@@ -116,7 +165,8 @@ class ProfileBackend:
         self._add_verb: str | None = None
 
     def _base(self) -> list[str]:
-        return [self.nix, "--extra-experimental-features", "nix-command flakes"]
+        # internal-json lets us show a progress percentage (see progress.py).
+        return [self.nix, "--extra-experimental-features", "nix-command flakes", "--log-format", "internal-json"]
 
     def add_verb(self) -> str:
         if self._add_verb is None:
@@ -186,18 +236,24 @@ class ProfileBackend:
             raise ValueError(f"Not a valid profile element name: {name!r}")
         return self._base() + ["profile", "remove", name]
 
-    def upgrade_command(self) -> list[str]:
-        return self._base() + ["profile", "upgrade", "--all"]
+    def upgrade_command(self, name: str | None = None) -> list[str]:
+        if name is not None and (not name or name.startswith("-")):
+            raise ValueError(f"Not a valid profile element name: {name!r}")
+        return self._base() + ["profile", "upgrade", name if name else "--all"]
 
-    def install(self, attr: str, on_line: LineCallback | None = None, allow_unfree: bool = False, allow_insecure: bool = False) -> int:
+    def install(self, attr: str, on_line: LineCallback | None = None, allow_unfree: bool = False,
+                allow_insecure: bool = False, on_progress: ProgressCallback | None = None) -> int:
         argv, env = self.install_command(attr, allow_unfree, allow_insecure)
-        return run_command(argv, on_line, env)
+        return run_command(argv, on_line, env, on_progress)
 
-    def remove(self, name: str, on_line: LineCallback | None = None) -> int:
-        return run_command(self.remove_command(name), on_line)
+    def remove(self, name: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        return run_command(self.remove_command(name), on_line, None, on_progress)
 
-    def upgrade_all(self, on_line: LineCallback | None = None) -> int:
-        return run_command(self.upgrade_command(), on_line)
+    def upgrade(self, name: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        return run_command(self.upgrade_command(name), on_line, None, on_progress)
+
+    def upgrade_all(self, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        return run_command(self.upgrade_command(), on_line, None, on_progress)
 
 
 # -- system configuration ---------------------------------------------------
@@ -294,14 +350,14 @@ class SystemBackend:
                 raise ValueError(f"Not a valid package attribute: {attr!r}")
         return ["pkexec", helper, "apply", *sorted(set(attrs), key=str.lower)]
 
-    def install(self, attr: str, on_line: LineCallback | None = None) -> int:
-        return run_command(self.apply_command(self.read_packages() + [attr]), on_line)
+    def install(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        return run_command(self.apply_command(self.read_packages() + [attr]), on_line, None, on_progress)
 
-    def remove(self, attr: str, on_line: LineCallback | None = None) -> int:
-        return run_command(self.apply_command([a for a in self.read_packages() if a != attr]), on_line)
+    def remove(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        return run_command(self.apply_command([a for a in self.read_packages() if a != attr]), on_line, None, on_progress)
 
-    def upgrade_all(self, on_line: LineCallback | None = None) -> int:
+    def upgrade_all(self, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
         helper = find_helper()
         if not helper:
             raise RuntimeError("The nix-packages-gui-helper program was not found")
-        return run_command(["pkexec", helper, "upgrade"], on_line)
+        return run_command(["pkexec", helper, "upgrade"], on_line, None, on_progress)

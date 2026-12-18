@@ -19,14 +19,36 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Iterable, Iterator, Sequence
 
 CHANNEL_URL = "https://channels.nixos.org/{channel}/packages.json.br"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 NIXOS_PLATFORMS = ("x86_64-linux", "aarch64-linux", "i686-linux", "riscv64-linux", "armv7l-linux")
 
 CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+# Package sets that hold libraries, plugins and language packages rather than
+# applications. Search hides them unless asked, so "requests" or "hello" don't
+# return dozens of near-identical entries.
+LIBRARY_SET_RE = re.compile(
+    r"^(python\d*Packages|python\d+|pypy\d*Packages|haskellPackages|haskell|rPackages|perl\d*Packages"
+    r"|nodePackages\w*|ocamlPackages\w*|lua\d*Packages|luajitPackages|emacsPackages|vimPlugins"
+    r"|rubyPackages\w*|php\d*Extensions|php\d*Packages|coqPackages\w*|idrisPackages|juliaPackages"
+    r"|texlivePackages|beamPackages|beam\w*Packages|chickenPackages\w*|sbclPackages|eclPackages"
+    r"|clispPackages|akkuPackages|elmPackages|octavePackages|tclPackages|typstPackages|rocmPackages\w*"
+    r"|linuxPackages\w*|linuxKernel|dotnetCorePackages|qt\d+|libsForQt5|vdrPlugins|kodiPackages"
+    r"|gimpPlugins|obs-studio-plugins|vscode-extensions|tree-sitter-grammars|androidenv|darwin"
+    r"|pkgs\w+|haxePackages|dhallPackages|nimPackages|gnuradio\w*Packages|mpvScripts|hunspellDicts"
+    r"|aspellDicts|wordpressPackages|fishPlugins|zshPlugins|tmuxPlugins|terraform-providers|nltk-data|lispPackages\w*)$"
+)
+
+
+def is_library(attr: str) -> bool:
+    """Whether ``attr`` lives in a set of libraries or plugins (see LIBRARY_SET_RE)."""
+    head, dot, _ = attr.partition(".")
+    return bool(dot) and bool(LIBRARY_SET_RE.match(head))
+
 
 ProgressCallback = Callable[[str, float | None], None]
 
@@ -76,10 +98,42 @@ class Package:
     maintainers: list[str] = field(default_factory=list)
     platforms: list[str] = field(default_factory=list)
     position: str = ""
+    # From Flathub's app catalogue, when this package is a known desktop app.
+    app_id: str = ""
+    app_name: str = ""
+    app_summary: str = ""
+    icon_url: str = ""
+    screenshots: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)
+
+    @property
+    def summary(self) -> str:
+        """One line about the package: the app's own tagline if it has one."""
+        return self.app_summary or self.description
 
     @property
     def display_name(self) -> str:
-        return self.pname or self.attr
+        """A friendly name: "Firefox", "mpv" rather than "mpv-with-scripts", "requests" not the full attr."""
+        if self.app_name:
+            return self.app_name
+        short = self.attr.rsplit(".", 1)[-1]
+        if not self.pname or (self.pname.lower().startswith(short.lower() + "-") and short):
+            return short
+        return self.pname
+
+    @property
+    def about(self) -> str:
+        """The long description with nixpkgs' hard line wraps joined back into paragraphs."""
+        paragraphs = re.split(r"\n\s*\n", self.long_description.strip())
+        out = []
+        for para in paragraphs:
+            lines = [l.strip() for l in para.splitlines()]
+            # Keep lists and indented blocks as they are; join ordinary wrapped prose.
+            if any(l.startswith(("-", "*", "•")) or re.match(r"\d+[.)] ", l) for l in lines):
+                out.append("\n".join(lines))
+            else:
+                out.append(" ".join(l for l in lines if l))
+        return "\n\n".join(p for p in out if p)
 
     @property
     def source_url(self) -> str:
@@ -177,9 +231,12 @@ def iter_packages_json(stream) -> Iterator[Package]:
         yield package_from_json(attr, data)
 
 
+_APP_COLUMNS = "app_id, app_name, app_summary, icon_url, screenshots, categories"
+_FROM = "packages LEFT JOIN app_match USING (attr) LEFT JOIN apps USING (app_id)"
+
 _COLUMNS = (
     "attr, pname, version, description, long_description, homepage, license, "
-    "unfree, broken, insecure, main_program, maintainers, platforms, position"
+    "unfree, broken, insecure, main_program, maintainers, platforms, position, library"
 )
 
 
@@ -235,9 +292,15 @@ class Catalog:
                 pname TEXT, version TEXT, description TEXT, long_description TEXT,
                 homepage TEXT, license TEXT,
                 unfree INTEGER, broken INTEGER, insecure INTEGER,
-                main_program TEXT, maintainers TEXT, platforms TEXT, position TEXT
+                main_program TEXT, maintainers TEXT, platforms TEXT, position TEXT,
+                library INTEGER
             );
             CREATE INDEX packages_pname ON packages (pname COLLATE NOCASE);
+            CREATE TABLE apps (
+                app_id TEXT PRIMARY KEY, app_name TEXT, app_summary TEXT, app_homepage TEXT,
+                icon_url TEXT, screenshots TEXT, categories TEXT
+            );
+            CREATE TABLE app_match (attr TEXT PRIMARY KEY, app_id TEXT);
             """
         )
 
@@ -255,16 +318,17 @@ class Catalog:
                     pkg.attr, pkg.pname, pkg.version, pkg.description, pkg.long_description,
                     pkg.homepage, pkg.license, int(pkg.unfree), int(pkg.broken), int(pkg.insecure),
                     pkg.main_program, json.dumps(pkg.maintainers), json.dumps(pkg.platforms), pkg.position,
+                    int(is_library(pkg.attr)),
                 )
             )
             n += 1
             if len(batch) >= 5000:
-                db.executemany(f"INSERT OR REPLACE INTO packages ({_COLUMNS}) VALUES ({','.join('?' * 14)})", batch)
+                db.executemany(f"INSERT OR REPLACE INTO packages ({_COLUMNS}) VALUES ({','.join('?' * 15)})", batch)
                 batch.clear()
                 if progress:
                     progress(f"Indexed {n:,} packages", None)
         if batch:
-            db.executemany(f"INSERT OR REPLACE INTO packages ({_COLUMNS}) VALUES ({','.join('?' * 14)})", batch)
+            db.executemany(f"INSERT OR REPLACE INTO packages ({_COLUMNS}) VALUES ({','.join('?' * 15)})", batch)
         db.executemany(
             "INSERT INTO info (key, value) VALUES (?, ?)",
             [("schema", str(SCHEMA_VERSION)), ("channel", channel), ("updated", str(int(time.time())))],
@@ -295,7 +359,23 @@ class Catalog:
             if progress:
                 progress("Indexing packages", None)
             stream = io.BufferedReader(_BrotliStream(tmp), 1 << 20)
-            return self.build(iter_packages_json(stream), channel=channel, progress=progress)
+            count = self.build(iter_packages_json(stream), channel=channel, progress=progress)
+        self.refresh_apps(progress)
+        return count
+
+    def refresh_apps(self, progress: ProgressCallback | None = None, url: str | None = None) -> int:
+        """Download Flathub's app catalogue and match it. Failure only costs icons."""
+        from . import appstream
+
+        if progress:
+            progress("Getting app icons and categories", None)
+        try:
+            apps = appstream.download_apps(url or appstream.APPSTREAM_URL)
+        except Exception as err:  # network, gzip or XML trouble: keep going without
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO info VALUES ('apps_error', ?)", (str(err),))
+            return 0
+        return self.set_apps(apps)
 
     # -- queries ----------------------------------------------------------
 
@@ -310,13 +390,61 @@ class Catalog:
             maintainers=json.loads(row["maintainers"] or "[]"),
             platforms=json.loads(row["platforms"] or "[]"),
             position=row["position"],
+            app_id=row["app_id"] or "",
+            app_name=row["app_name"] or "",
+            app_summary=row["app_summary"] or "",
+            icon_url=row["icon_url"] or "",
+            screenshots=json.loads(row["screenshots"] or "[]"),
+            categories=json.loads(row["categories"] or "[]"),
         )
 
-    def get(self, attr: str) -> Package | None:
-        row = self.db.execute(f"SELECT {_COLUMNS} FROM packages WHERE attr = ?", (attr,)).fetchone()
-        return self._row_to_package(row) if row else None
+    def _select(self, where: str, params: Sequence = (), tail: str = "") -> list[Package]:
+        sql = f"SELECT {_COLUMNS}, {_APP_COLUMNS} FROM {_FROM} WHERE {where} {tail}"
+        return [self._row_to_package(r) for r in self.db.execute(sql, list(params)).fetchall()]
 
-    def search(self, query: str, limit: int = 200) -> list[Package]:
+    def get(self, attr: str) -> Package | None:
+        found = self._select("attr = ?", [attr])
+        return found[0] if found else None
+
+    def app_count(self) -> int:
+        try:
+            return self.db.execute("SELECT count(*) FROM app_match").fetchone()[0]
+        except sqlite3.DatabaseError:
+            return 0
+
+    def in_category(self, key: str, limit: int = 500) -> list[Package]:
+        """Desktop apps in one of appstream.CATEGORIES, alphabetically."""
+        return self._select(
+            "categories LIKE ? AND broken = 0", [f'%"{key}"%'],
+            "ORDER BY lower(app_name), length(attr) LIMIT " + str(int(limit)),
+        )
+
+    def set_apps(self, apps: list) -> int:
+        """Store Flathub app data and match it to packages. Returns how many matched."""
+        from .appstream import _Candidate, match_apps
+
+        rows = [
+            _Candidate(r["attr"], r["pname"] or "", r["homepage"] or "")
+            for r in self.db.execute("SELECT attr, pname, homepage FROM packages WHERE library = 0")
+        ]
+        matches = match_apps(rows, apps)
+        wanted = set(matches.values())
+        with self.db:
+            self.db.execute("DELETE FROM apps")
+            self.db.execute("DELETE FROM app_match")
+            self.db.executemany(
+                "INSERT OR REPLACE INTO apps VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (a.app_id, a.name, a.summary, a.homepage, a.icon_url,
+                     json.dumps(a.screenshots), json.dumps(a.categories))
+                    for a in apps if a.app_id in wanted
+                ],
+            )
+            self.db.executemany("INSERT INTO app_match VALUES (?, ?)", list(matches.items()))
+            self.db.execute("INSERT OR REPLACE INTO info VALUES ('apps_updated', ?)", (str(int(time.time())),))
+        return len(matches)
+
+    def search(self, query: str, limit: int = 200, include_libraries: bool = False) -> list[Package]:
         """Find packages whose name, attribute or description contain every word of ``query``.
 
         Results are ranked: exact name matches first, then names that start with
@@ -328,34 +456,33 @@ class Catalog:
             return []
         like = [f"%{_escape_like(w)}%" for w in words]
         where = " AND ".join(
-            "(lower(attr) LIKE ? ESCAPE '\\' OR lower(pname) LIKE ? ESCAPE '\\' OR lower(description) LIKE ? ESCAPE '\\')"
+            "(lower(attr) LIKE ? ESCAPE '\\' OR lower(pname) LIKE ? ESCAPE '\\' OR lower(description) LIKE ? ESCAPE '\\'"
+            " OR lower(app_name) LIKE ? ESCAPE '\\')"
             for _ in words
         )
         params: list = []
         for pattern in like:
-            params += [pattern, pattern, pattern]
+            params += [pattern, pattern, pattern, pattern]
         q = " ".join(words)
         qe = _escape_like(q)
         rank = """
             CASE
-              WHEN lower(pname) = ? OR lower(attr) = ? OR lower(attr) LIKE ? ESCAPE '\\' THEN 0
+              WHEN lower(pname) = ? OR lower(attr) = ? OR lower(attr) LIKE ? ESCAPE '\\' OR lower(app_name) = ? THEN 0
               WHEN lower(pname) LIKE ? ESCAPE '\\' OR lower(attr) LIKE ? ESCAPE '\\' THEN 1
               WHEN lower(pname) LIKE ? ESCAPE '\\' OR lower(attr) LIKE ? ESCAPE '\\' THEN 2
               ELSE 3
             END
         """
-        params_rank = [q, q, f"%.{qe}", f"{qe}%", f"{qe}%", f"%{qe}%", f"%{qe}%"]
+        params_rank = [q, q, f"%.{qe}", q, f"{qe}%", f"{qe}%", f"%{qe}%", f"%{qe}%"]
         # For several words, prefer packages whose name contains more of them.
         words_in_name = " + ".join("(lower(attr) LIKE ? ESCAPE '\\')" for _ in words)
         params_rank += like
-        sql = f"""
-            SELECT {_COLUMNS} FROM packages
-            WHERE {where}
-            ORDER BY {rank}, {words_in_name} DESC, instr(attr, '.') > 0, broken, length(attr), attr
-            LIMIT ?
-        """
-        rows = self.db.execute(sql, params + params_rank + [limit]).fetchall()
-        return [self._row_to_package(r) for r in rows]
+        # Known desktop apps come before command-line tools within each tier.
+        return self._select(
+            f"{where} {'' if include_libraries else 'AND library = 0'}",
+            params + params_rank + [limit],
+            f"ORDER BY {rank}, app_id IS NULL, {words_in_name} DESC, instr(attr, '.') > 0, broken, length(attr), attr LIMIT ?",
+        )
 
 
 def _escape_like(text: str) -> str:
