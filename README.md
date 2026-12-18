@@ -32,18 +32,53 @@ KDE Discover and GNOME Software. Built with Python, GTK 4 and libadwaita.
 - **Watch progress.** Installs run one at a time in the background, with a
   percentage and download size read from Nix's machine-readable log
   (`--log-format internal-json`). The Activity button shows the full output.
+- **Try before you install.** "Try It" builds the package without adding it to
+  any profile, then opens the app, or a terminal with the command on its PATH.
+  Garbage collection removes it again later.
+- **Install with Home Manager.** If `home-manager` is installed, packages can go
+  into `~/.config/home-manager/nix-packages-gui.nix` (`home.packages`), followed
+  by `home-manager switch`. A failed switch puts the old list back.
+- **Flake-based configurations.** System-wide installs work with a classic
+  `/etc/nixos` or a flake in any folder (Preferences): with a `flake.nix` the app
+  runs `nixos-rebuild switch --flake DIR#HOST` and adds its file to git.
+- **Unfree software, handled.** Installing Steam or Chrome system-wide or with
+  Home Manager offers to allow just that package (with
+  `nixpkgs.config.allowUnfreePredicate` in the app's own file) or all unfree
+  software.
+- **Stable or unstable per package.** "Just for me" installs can come from the
+  default nixpkgs, the latest stable release or `nixos-unstable`, and the page
+  shows that version first.
+- **Ratings and reviews.** Star ratings and reviews from the Open Desktop
+  Ratings Service (odrs.gnome.org), the same service GNOME Software and KDE
+  Discover use.
+- **History and rollback.** The History page lists every version of your
+  profile (with what changed), Home Manager generations and NixOS system
+  generations. "Restore" switches back in one click.
+- **Free up space.** Shows how full the disk holding `/nix/store` is, and runs
+  `nix-collect-garbage`, optionally deleting versions older than 30 days.
+- **Update notifications.** A daily background check (a systemd user timer,
+  switched on in Preferences or by the NixOS module) shows a notification when
+  updates are available.
+- **Flatpak alongside Nix.** Flathub apps that nixpkgs doesn't have appear in
+  search and categories with a Flatpak badge, and install with
+  `flatpak install --user` (needs `services.flatpak.enable = true;`).
 
 | Search | Details |
 | --- | --- |
 | ![Search](docs/screenshots/search.png) | ![Details](docs/screenshots/details.png) |
 
-| Installed, with updates |
-| --- |
-| ![Installed](docs/screenshots/installed.png) |
+| Installed, with updates | History and rollback |
+| --- | --- |
+| ![Installed](docs/screenshots/installed.png) | ![History](docs/screenshots/history.png) |
+
+| Ratings and reviews | Flathub apps nixpkgs lacks |
+| --- | --- |
+| ![Reviews](docs/screenshots/reviews.png) | ![Flatpak](docs/screenshots/flatpak.png) |
 
 The app needs to reach `channels.nixos.org` (package list) and
-`dl.flathub.org` (icons, screenshots and categories). Without Flathub it
-still works, with coloured initials instead of icons and no categories.
+`dl.flathub.org` (icons, screenshots and categories), and `odrs.gnome.org`
+(ratings and reviews). Without Flathub it still works, with coloured initials
+instead of icons and no categories; without ODRS there are simply no stars.
 
 Update badges compare your installed version with the downloaded package
 list. If your system follows an older nixpkgs than the list, "Update" can
@@ -71,7 +106,13 @@ leave a package where it is until your system's nixpkgs moves on.
 ```
 
 The module installs the app, enables polkit (for the password prompt) and turns
-on the `nix-command` and `flakes` features that `nix profile` needs.
+on the `nix-command` and `flakes` features that `nix profile` needs. Two more
+options are off by default:
+
+```nix
+programs.nix-packages-gui.flatpak.enable = true;             # install Flathub apps nixpkgs lacks
+programs.nix-packages-gui.updateNotifications.enable = true; # daily update check for every user
+```
 
 ### Just try it
 
@@ -100,14 +141,28 @@ shows a banner with these steps until it finds the import. If `/etc/nixos` is a
 git repository, the app runs `git add --intent-to-add` on the file so your flake
 can see it.
 
-Unfree packages installed system-wide need `nixpkgs.config.allowUnfree = true;`
-in your configuration. For "just for me" installs the app sets
-`NIXPKGS_ALLOW_UNFREE=1` for you after asking.
+If your configuration lives somewhere else, such as a flake in
+`~/nixos-config`, set the folder (and the flake's host name, if it isn't this
+computer's) in Preferences. The folder must belong to you or root.
+
+Unfree packages installed system-wide or with Home Manager are allowed by name
+in the app's own file when you agree to it. If your configuration also sets
+`allowUnfreePredicate`, choose "Allow All Unfree" instead, since only one
+predicate can be in effect. For "just for me" installs the app sets
+`NIXPKGS_ALLOW_UNFREE=1` for you.
+
+Home Manager works the same way: import `./nix-packages-gui.nix` from your
+`home.nix`.
 
 ## Preferences
 
-- **Install packages:** whether Install defaults to "Just for me" or "System-wide".
-  You can also choose on each package's page.
+- **Install packages:** whether Install defaults to "Just for me", "Home Manager"
+  or "System-wide". You can also choose on each package's page.
+- **Show apps from Flathub:** list Flathub apps that nixpkgs doesn't have.
+- **NixOS configuration folder and flake host name**, and the **Home Manager
+  folder**.
+- **Check for updates in the background:** writes and enables a systemd user
+  timer that runs `nix-packages-gui --check-updates` once a day.
 - **Flake for "just for me" installs:** `nixpkgs` by default, which on NixOS
   follows your system's nixpkgs.
 - **Channel:** which package list to search. Empty means it matches your system
@@ -124,6 +179,12 @@ in your configuration. For "just for me" installs the app sets
 | `src/nix_packages_gui/backends.py` | `nix profile` installs, and reading/writing the managed NixOS module |
 | `src/nix_packages_gui/helper.py` | The small root helper run through `pkexec`: writes the module, rebuilds, rolls back on failure |
 | `src/nix_packages_gui/window.py` | The GTK 4 / libadwaita interface |
+| `src/nix_packages_gui/pages.py` | The History page, clean-up dialog, and ratings and reviews |
+| `src/nix_packages_gui/history.py` | Profile versions and system and Home Manager generations, garbage collection |
+| `src/nix_packages_gui/flatpak.py` | Installing, updating and removing Flatpak apps from Flathub |
+| `src/nix_packages_gui/odrs.py` | Ratings and reviews from odrs.gnome.org |
+| `src/nix_packages_gui/trying.py` | "Try It": run a built package, or open a terminal with it |
+| `src/nix_packages_gui/updates.py` | Finding updates, the `--check-updates` mode and its systemd timer |
 | `src/nix_packages_gui/operations.py` | Background queue for install, remove and update jobs |
 
 Package names are checked against a strict pattern before they are written to

@@ -48,6 +48,15 @@ class AppInfo:
     """Image URLs, roughly 750 px wide where Flathub offers that size."""
     categories: list[str] = field(default_factory=list)
     """Our category keys (see CATEGORIES), not raw freedesktop names."""
+    description: str = ""
+    license: str = ""
+    developer: str = ""
+    version: str = ""
+    """Latest release on Flathub."""
+
+    @property
+    def proprietary(self) -> bool:
+        return self.license.startswith("LicenseRef-proprietary")
 
     @property
     def short_id(self) -> str:
@@ -83,6 +92,28 @@ def _untranslated(parent: ET.Element, tag: str) -> str:
         if child.get(XML_LANG) in (None, "en", "C"):
             return _text(child)
     return ""
+
+
+def _description(comp: ET.Element) -> str:
+    """Untranslated description as plain text: paragraphs, and list items as "• " lines."""
+    desc = None
+    for el in comp.findall("description"):
+        if el.get(XML_LANG) in (None, "en", "C"):
+            desc = el
+            break
+    if desc is None:
+        return ""
+    parts = []
+    for child in desc:
+        if child.get(XML_LANG) not in (None, "en", "C"):
+            continue
+        if child.tag == "p":
+            parts.append(" ".join("".join(child.itertext()).split()))
+        elif child.tag in ("ul", "ol"):
+            items = ["• " + " ".join("".join(li.itertext()).split())
+                     for li in child.findall("li") if li.get(XML_LANG) in (None, "en", "C")]
+            parts.append("\n".join(items))
+    return "\n\n".join(p for p in parts if p)
 
 
 def _pick_screenshot(shot: ET.Element) -> str:
@@ -131,6 +162,11 @@ def parse_component(comp: ET.Element) -> AppInfo | None:
         key = _FD_TO_KEY.get(_text(cat))
         if key and key not in categories:
             categories.append(key)
+    developer = _untranslated(comp, "developer_name")
+    dev_el = comp.find("developer")
+    if not developer and dev_el is not None:
+        developer = _untranslated(dev_el, "name")
+    release = comp.find("releases/release")
     return AppInfo(
         app_id=app_id,
         name=name,
@@ -139,6 +175,10 @@ def parse_component(comp: ET.Element) -> AppInfo | None:
         icon_url=icon_url,
         screenshots=screenshots,
         categories=categories,
+        description=_description(comp),
+        license=_text(comp.find("project_license")),
+        developer=developer,
+        version=(release.get("version") or "") if release is not None else "",
     )
 
 

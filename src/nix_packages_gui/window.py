@@ -8,18 +8,22 @@ from typing import Callable
 
 from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
-from . import APP_NAME, images
+from . import APP_NAME, images, trying, updates
 from .backends import (
+    FLAKE_HOST_RE,
+    HomeManagerBackend,
     InstalledPackage,
     ProfileBackend,
     SystemBackend,
     current_system,
-    is_newer,
     system_store_path,
+    unfree_names,
 )
 from .appstream import CATEGORIES
-from .catalog import Catalog, Package, detect_channel
+from .catalog import Catalog, Package, detect_channel, latest_stable_channel
+from .flatpak import FlatpakBackend
 from .operations import Operation, OperationQueue
+from .pages import HistoryView, ReviewsSection, stars_text
 from .settings import Settings
 
 # Shown on the Explore page before the user searches, like Discover's front page.
@@ -35,9 +39,18 @@ CSS = """
 .screenshot { border-radius: 12px; }
 .badge { padding: 2px 8px; border-radius: 99px; font-weight: bold; }
 .badge.update { background: alpha(@accent_bg_color, 0.15); color: @accent_color; }
+.badge.flathub { background: alpha(@window_fg_color, 0.08); }
+.rating-stars { color: #e5a50a; letter-spacing: 1px; }
 """
 
-TARGET_LABELS = {"profile": "Just for me", "system": "System-wide"}
+TARGET_LABELS = {"profile": "Just for me", "home": "Home Manager", "system": "System-wide", "flatpak": "Flatpak"}
+SOURCE_LABELS = {
+    "profile": "Installed for you",
+    "home": "Installed with Home Manager",
+    "system": "Installed system-wide",
+    "flatpak": "Flatpak apps",
+}
+FLATPAK_SETUP = "services.flatpak.enable = true;"
 
 
 def run_in_thread(work: Callable, done: Callable | None = None) -> None:
@@ -119,8 +132,15 @@ class Window(Adw.ApplicationWindow):
         self.catalog_lock = threading.Lock()
         self.profile = ProfileBackend(flake=self.settings.flake)
         self.system = SystemBackend()
+        self.system.configure(self.settings.system_config_dir, self.settings.flake_host)
         self.system_available = SystemBackend.available()
         self.system_imported = False
+        self.home = HomeManagerBackend()
+        self.home.configure(self.settings.home_manager_dir)
+        self.home_available = HomeManagerBackend.available()
+        self.home_imported = False
+        self.flatpak = FlatpakBackend()
+        self.flatpak_available = self.flatpak.available()
         self.queue = OperationQueue()
         self.queue.connect("changed", self._on_queue_changed)
         self.queue.connect("finished", self._on_operation_finished)
@@ -129,8 +149,7 @@ class Window(Adw.ApplicationWindow):
         self.installed: dict[str, list[InstalledPackage]] = {}
         self.known: dict[str, Package] = {}
         self.updates: dict[tuple[str, str], str] = {}  # (source, attr) -> newer version
-        self.profile_items: list[InstalledPackage] = []
-        self.system_items: list[InstalledPackage] = []
+        self.items: dict[str, list[InstalledPackage]] = {s: [] for s in SOURCE_LABELS}
         self.search_serial = 0
         self.detail_page: DetailPage | None = None
         self.category_page: CategoryPage | None = None
@@ -163,6 +182,9 @@ class Window(Adw.ApplicationWindow):
         self.stack.add_titled_with_icon(self._build_explore(), "explore", "Explore", "system-search-symbolic")
         self.installed_view = self._build_installed()
         self.stack.add_titled_with_icon(self.installed_view, "installed", "Installed", "emblem-ok-symbolic")
+        self.history_view = HistoryView(self)
+        self.stack.add_titled_with_icon(self.history_view, "history", "History", "document-open-recent-symbolic")
+        self.stack.connect("notify::visible-child-name", self._on_page_changed)
 
         header = Adw.HeaderBar()
         switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
@@ -182,6 +204,7 @@ class Window(Adw.ApplicationWindow):
         model = Gio_menu(
             [
                 ("Refresh package list", "win.refresh-catalog"),
+                ("Free up space", "win.cleanup"),
                 ("Preferences", "win.preferences"),
                 ("Activity", "win.activity"),
                 ("About Nix Packages", "app.about"),
@@ -222,6 +245,7 @@ class Window(Adw.ApplicationWindow):
         add("preferences", self.show_preferences, ["<primary>comma"])
         add("activity", self.show_activity)
         add("search", self.focus_search, ["<primary>f"])
+        add("cleanup", lambda: (self.stack.set_visible_child_name("history"), self.history_view.confirm_cleanup()))
 
     # -- explore --------------------------------------------------------------
 
@@ -358,7 +382,7 @@ class Window(Adw.ApplicationWindow):
 
     def show_category(self, key: str, label: str) -> None:
         with self.catalog_lock:
-            apps = self.catalog.in_category(key)
+            apps = self.catalog.in_category(key, flathub=self.settings.show_flathub)
         page = CategoryPage(label, apps, self)
         self.category_page = page
         page.connect("hidden", lambda p: setattr(self, "category_page", None) if self.category_page is p else None)
@@ -400,7 +424,8 @@ class Window(Adw.ApplicationWindow):
 
         def work():
             with self.catalog_lock:
-                return self.catalog.search(query, limit=200, include_libraries=include_libraries)
+                return self.catalog.search(query, limit=200, include_libraries=include_libraries,
+                                           flathub=self.settings.show_flathub)
 
         def done(results):
             if serial != self.search_serial:
@@ -492,55 +517,70 @@ class Window(Adw.ApplicationWindow):
     # -- installed --------------------------------------------------------------
 
     def _build_installed(self) -> Gtk.Widget:
-        self.profile_group = Adw.PreferencesGroup(
-            title="Installed for you",
-            description="Packages in your Nix profile. They are available to your user straight away.",
-        )
-        update_profile = Gtk.Button(label="Update all", valign=Gtk.Align.CENTER)
-        self.update_profile_button = update_profile
-        update_profile.connect("clicked", lambda *_: self.upgrade("profile"))
-        self.profile_group.set_header_suffix(update_profile)
-        self.profile_rows: list[Gtk.Widget] = []
-
-        self.system_group = Adw.PreferencesGroup(
-            title="Installed system-wide",
-            description="Packages this app has added to your NixOS configuration.",
-        )
-        update_system = Gtk.Button(label="Update system", valign=Gtk.Align.CENTER)
-        self.update_system_button = update_system
-        update_system.connect("clicked", lambda *_: self.upgrade("system"))
-        self.system_group.set_header_suffix(update_system)
-        self.system_rows: list[Gtk.Widget] = []
-
+        descriptions = {
+            "profile": ("Packages in your Nix profile. They are available to your user straight away.",
+                        "Update all", "Nothing installed for your user yet."),
+            "home": ("Packages this app has added to your Home Manager configuration.",
+                     "Update", "Nothing installed with Home Manager through this app yet."),
+            "system": ("Packages this app has added to your NixOS configuration.",
+                       "Update system", "Nothing installed system-wide through this app yet."),
+            "flatpak": ("Apps from Flathub, installed as Flatpaks.",
+                        "Update all", "No Flatpak apps installed."),
+        }
+        # source -> (group, rows, update button, button label, empty text)
+        self.installed_groups: dict[str, tuple[Adw.PreferencesGroup, list[Gtk.Widget], Gtk.Button, str, str]] = {}
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
         for side in ("top", "bottom", "start", "end"):
             getattr(box, f"set_margin_{side}")(18)
-        box.append(self.profile_group)
-        box.append(self.system_group)
+        for source, (description, label, empty) in descriptions.items():
+            group = Adw.PreferencesGroup(title=SOURCE_LABELS[source], description=description)
+            button = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+            button.connect("clicked", lambda *_, s=source: self.upgrade(s))
+            group.set_header_suffix(button)
+            self.installed_groups[source] = (group, [], button, label, empty)
+            box.append(group)
         return Gtk.ScrolledWindow(child=Adw.Clamp(maximum_size=900, child=box), hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+    def source_available(self, source: str) -> bool:
+        return {
+            "profile": True,
+            "home": self.home_available,
+            "system": self.system_available,
+            "flatpak": self.flatpak_available,
+        }[source]
 
     def reload_installed(self) -> None:
         def work():
-            profile = self.profile.list_installed()
-            system = self.system.list_installed() if self.system_available else []
-            imported = self.system.is_imported() if self.system_available else False
-            # Look up each package in the catalog once, and find system packages' versions
-            # from the store path that provides their main program.
+            items = {
+                "profile": self.profile.list_installed(),
+                "home": self.home.list_installed() if self.home_available else [],
+                "system": self.system.list_installed() if self.system_available else [],
+                "flatpak": self.flatpak.list_installed() if self.flatpak_available else [],
+            }
+            imported = {
+                "system": self.system.is_imported() if self.system_available else False,
+                "home": self.home.is_imported() if self.home_available else False,
+            }
+            # Look up each package in the catalog once, and find the versions of system
+            # and Home Manager packages from the store path that provides their main program.
             known: dict[str, Package] = {}
             with self.catalog_lock:
                 if self.catalog.is_ready():
-                    for item in profile + system:
+                    for item in [i for group in items.values() for i in group]:
                         if item.attr and item.attr not in known:
                             pkg = self.catalog.get(item.attr)
                             if pkg is not None:
                                 known[item.attr] = pkg
-            for item in system:
-                pkg = known.get(item.attr)
-                if pkg is not None and not item.store_paths:
-                    path = system_store_path(pkg.main_program)
-                    if path:
-                        item.store_paths = [path]
-            return profile, system, imported, known
+            home_bin = HomeManagerBackend.bin_dir()
+            for source, sw in (("system", "/run/current-system/sw/bin"), ("home", home_bin)):
+                for item in items[source]:
+                    pkg = known.get(item.attr)
+                    if pkg is not None and not item.store_paths and sw:
+                        path = system_store_path(pkg.main_program, sw)
+                        if path:
+                            item.store_paths = [path]
+            flatpak_updates = self.flatpak.updates() if items["flatpak"] else {}
+            return items, imported, known, flatpak_updates
 
         def done(result):
             if isinstance(result, Exception):
@@ -551,15 +591,15 @@ class Window(Adw.ApplicationWindow):
         run_in_thread(work, done)
 
     def _apply_installed(self, result) -> None:
-        self.profile_items, self.system_items, self.system_imported, self.known = result
+        self.items, imported, self.known, flatpak_updates = result
+        self.system_imported = imported["system"]
+        self.home_imported = imported["home"]
         self.installed = {}
-        self.updates = {}
-        for item in self.profile_items + self.system_items:
+        everything = [i for group in self.items.values() for i in group]
+        for item in everything:
             if item.attr:
                 self.installed.setdefault(item.attr, []).append(item)
-                pkg = self.known.get(item.attr)
-                if pkg is not None and is_newer(pkg.version, item.version):
-                    self.updates[(item.source, item.attr)] = pkg.version
+        self.updates = updates.find_updates(everything, self.known.get, self.settings.flake, flatpak_updates)
         self._fill_installed()
         self._refresh_result_states()
         self._update_banner()
@@ -567,31 +607,26 @@ class Window(Adw.ApplicationWindow):
             self.detail_page.update_state()
 
     def _fill_installed(self) -> None:
-        for group, rows, items, empty in (
-            (self.profile_group, self.profile_rows, self.profile_items, "Nothing installed for your user yet."),
-            (self.system_group, self.system_rows, self.system_items, "Nothing installed system-wide through this app yet."),
-        ):
+        for source, (group, rows, button, label, empty) in self.installed_groups.items():
             for row in rows:
                 group.remove(row)
             rows.clear()
+            items = self.items.get(source, [])
+            group.set_visible(self.source_available(source) and (source != "flatpak" or bool(items)))
             if not items:
                 row = Adw.ActionRow(title=empty)
                 row.add_css_class("dim-label")
                 group.add(row)
                 rows.append(row)
-                continue
-            for item in sorted(items, key=lambda i: (i.attr or i.name).lower()):
+            for item in sorted(items, key=lambda i: (self.known[i.attr].display_name if i.attr in self.known
+                                                     else i.attr or i.name).lower()):
                 pkg = self.known.get(item.attr)
                 row = InstalledRow(item, pkg, self, self.updates.get((item.source, item.attr), ""))
                 group.add(row)
                 rows.append(row)
-        self.system_group.set_visible(self.system_available)
-        for source, button, label in (
-            ("profile", self.update_profile_button, "Update all"),
-            ("system", self.update_system_button, "Update system"),
-        ):
             count = sum(1 for (s, _a) in self.updates if s == source)
             button.set_label(f"{label} ({count})" if count else label)
+            button.set_visible(bool(items) or source == "system")
             if count:
                 button.add_css_class("suggested-action")
             else:
@@ -607,6 +642,7 @@ class Window(Adw.ApplicationWindow):
             if a == attr:
                 return source, version
         return None
+
     def install_state(self, attr: str) -> str:
         if attr in self.queue.pending_attrs():
             return "working"
@@ -615,17 +651,20 @@ class Window(Adw.ApplicationWindow):
         return "installed" if attr in self.installed else ""
 
     def _update_banner(self) -> None:
-        needs_setup = (
-            self.system_available
-            and not self.system_imported
-            and (self.settings.install_target == "system" or bool(self.system_items))
-        )
-        if needs_setup:
+        target = self.settings.install_target
+        if self.system_available and not self.system_imported and (target == "system" or self.items["system"]):
             self.banner.set_title("Finish setting up system-wide installs")
-            self.banner.set_button_label("Show me how")
-            self.banner.set_revealed(True)
+        elif self.home_available and not self.home_imported and (target == "home" or self.items["home"]):
+            self.banner.set_title("Finish setting up Home Manager installs")
         else:
             self.banner.set_revealed(False)
+            return
+        self.banner.set_button_label("Show me how")
+        self.banner.set_revealed(True)
+
+    def _on_page_changed(self, *_):
+        if self.stack.get_visible_child_name() == "history":
+            self.history_view.refresh()
 
     # -- details ----------------------------------------------------------------
 
@@ -641,81 +680,191 @@ class Window(Adw.ApplicationWindow):
 
     # -- install / remove ---------------------------------------------------------
 
-    def request_install(self, pkg: Package, target: str) -> None:
+    def backend_for(self, source: str):
+        return {"profile": self.profile, "home": self.home, "system": self.system, "flatpak": self.flatpak}[source]
+
+    def available_targets(self, pkg: Package) -> list[str]:
+        """Where a package can be installed, in the order the details page offers them."""
+        if pkg.is_flatpak:
+            return ["flatpak"]
+        return [t for t in ("profile", "home", "system") if self.source_available(t)]
+
+    def default_target(self, pkg: Package) -> str:
+        targets = self.available_targets(pkg)
+        return self.settings.install_target if self.settings.install_target in targets else targets[0]
+
+    def request_install(self, pkg: Package, target: str, flake: str | None = None) -> None:
+        if target == "flatpak" and not self.flatpak_available:
+            self._explain_flatpak_setup(pkg)
+            return
         warnings = []
         if pkg.broken:
             warnings.append("It is marked as broken in nixpkgs, so it will probably fail to build.")
-        if not pkg.supports(current_system()):
+        if not pkg.is_flatpak and not pkg.supports(current_system()):
             warnings.append(f"It isn’t listed as supporting {current_system()}.")
         if pkg.insecure:
             warnings.append("It is marked as insecure: it has known security problems.")
-        if pkg.unfree:
-            if target == "system":
-                warnings.append(
-                    "It has an unfree license. Your configuration needs "
-                    "nixpkgs.config.allowUnfree = true; for this to work."
-                )
-            else:
-                warnings.append(f"It has an unfree license ({pkg.license or 'proprietary'}).")
-        if target == "system" and not self.system_imported:
+        if pkg.unfree and target in ("profile", "flatpak"):
+            warnings.append(f"It has an unfree license ({pkg.license or 'proprietary'}).")
+        imported = {"system": self.system_imported, "home": self.home_imported}
+        if target in imported and not imported[target]:
+            name = self.backend_for(target).managed_file.name
             warnings.append(
-                "Your NixOS configuration doesn’t import nix-packages-gui.nix yet, so the package "
-                "won’t appear until it does. Use “Show me how” in the banner for the one-line change."
+                f"Your configuration doesn’t import {name} yet, so the package won’t appear until it does. "
+                "Use “Show me how” in the banner for the one-line change."
             )
 
-        def go():
-            self._enqueue_install(pkg, target)
+        def then():
+            self._confirm_unfree(pkg, target, flake)
 
         if not warnings:
-            go()
+            then()
             return
-        dialog = Adw.AlertDialog(
-            heading=f"Install {pkg.display_name}?",
-            body="\n\n".join(warnings),
-        )
+        dialog = Adw.AlertDialog(heading=f"Install {pkg.display_name}?", body="\n\n".join(warnings))
         dialog.add_response("cancel", "Cancel")
-        dialog.add_response("install", "Install anyway")
+        dialog.add_response("install", "Install Anyway")
         dialog.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response("cancel")
-        dialog.connect("response", lambda _d, r: go() if r == "install" else None)
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _d, r: then() if r == "install" else None)
         dialog.present(self)
 
-    def _enqueue_install(self, pkg: Package, target: str) -> None:
+    def _confirm_unfree(self, pkg: Package, target: str, flake: str | None) -> None:
+        """NixOS and Home Manager refuse unfree packages unless allowed: offer to allow them."""
+        names = unfree_names(pkg.pname)
+        if not pkg.unfree or target not in ("system", "home") or not names:
+            self._enqueue_install(pkg, target, flake=flake)
+            return
+        config = self.backend_for(target).read_config()
+        if config.allows_unfree(names[0]):
+            self._enqueue_install(pkg, target, flake=flake)
+            return
+        where = "NixOS" if target == "system" else "Home Manager"
+        dialog = Adw.AlertDialog(
+            heading=f"Allow {pkg.display_name}’s license?",
+            body=(
+                f"{pkg.display_name} has an unfree license ({pkg.license or 'proprietary'}). {where} only installs "
+                f"unfree software you allow, so this app can allow it in its own file, {self.backend_for(target).managed_file}.\n\n"
+                "If your configuration already allows unfree software, choose “Already Allowed”."
+            ),
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("existing", "Already Allowed")
+        dialog.add_response("all", "Allow All Unfree")
+        dialog.add_response("one", f"Allow {pkg.display_name}")
+        dialog.set_response_appearance("one", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("one")
+        dialog.set_close_response("cancel")
+
+        def respond(_d, response):
+            if response == "one":
+                self._enqueue_install(pkg, target, unfree=names)
+            elif response == "all":
+                self._enqueue_install(pkg, target, allow_all_unfree=True)
+            elif response == "existing":
+                self._enqueue_install(pkg, target)
+
+        dialog.connect("response", respond)
+        dialog.present(self)
+
+    def _explain_flatpak_setup(self, pkg: Package) -> None:
+        dialog = Adw.AlertDialog(
+            heading="Set up Flatpak first",
+            body=(
+                f"{pkg.display_name} isn’t in nixpkgs, but it is on Flathub. To install Flatpak apps, add this line "
+                f"to your NixOS configuration and rebuild:\n\n{FLATPAK_SETUP}\n\n"
+                "If you use this app’s NixOS module, programs.nix-packages-gui.flatpak.enable = true; does the same."
+            ),
+        )
+        dialog.add_response("copy", "Copy Line")
+        dialog.add_response("close", "Close")
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
+        dialog.connect("response", lambda _d, r: self.get_clipboard().set(FLATPAK_SETUP) if r == "copy" else None)
+        dialog.present(self)
+
+    def _enqueue_install(self, pkg: Package, target: str, flake: str | None = None,
+                         unfree: list[str] | tuple = (), allow_all_unfree: bool = False) -> None:
         name = pkg.display_name
-        if target == "system":
-            run = lambda on_line, on_progress: self.system.install(pkg.attr, on_line, on_progress)  # noqa: E731
-            title = f"Install {name} system-wide"
-            done = f"Installed {name} system-wide"
+        if target in ("system", "home"):
+            backend = self.backend_for(target)
+            run = lambda on_line, on_progress: backend.install(  # noqa: E731
+                pkg.attr, on_line, on_progress, unfree=unfree, allow_all_unfree=allow_all_unfree)
+            where = " system-wide" if target == "system" else " with Home Manager"
+        elif target == "flatpak":
+            run = lambda on_line, on_progress: self.flatpak.install(pkg.attr, on_line, on_progress)  # noqa: E731
+            where = " from Flathub"
         else:
             run = lambda on_line, on_progress: self.profile.install(  # noqa: E731
-                pkg.attr, on_line, allow_unfree=pkg.unfree, allow_insecure=pkg.insecure, on_progress=on_progress
+                pkg.attr, on_line, allow_unfree=pkg.unfree, allow_insecure=pkg.insecure,
+                on_progress=on_progress, flake=flake,
             )
-            title = f"Install {name}"
-            done = f"Installed {name}"
-        self.queue.add(Operation(title=title, run=run, attr=pkg.attr, done_message=done,
+            where = ""
+        self.queue.add(Operation(title=f"Install {name}{where}", run=run, attr=pkg.attr,
+                                 done_message=f"Installed {name}{where}",
                                  failed_message=f"Couldn’t install {name}"))
         self.toast(f"Installing {name}…")
         self._refresh_result_states()
         if self.detail_page is not None:
             self.detail_page.update_state()
 
+    def try_package(self, pkg: Package, flake: str | None = None) -> None:
+        """Build a package without installing it, then open it (or a terminal with it)."""
+        name = pkg.display_name
+        result: dict[str, list[str]] = {}
+
+        def run(on_line, on_progress):
+            code, paths = self.profile.try_build(pkg.attr, on_line, pkg.unfree, pkg.insecure, on_progress, flake)
+            result["paths"] = paths
+            return code
+
+        def finished(op: Operation) -> None:
+            if op.status != "done":
+                return
+            paths = result.get("paths", [])
+            program = trying.program_in(paths, pkg.main_program)
+            try:
+                if program and pkg.app_id:
+                    trying.spawn([program])
+                    op.done_message = f"Opened {name}. Nothing was installed."
+                    return
+                terminal = trying.find_terminal()
+                if terminal is None:
+                    op.done_message = f"{name} is ready, but no terminal app was found to open it in"
+                    return
+                trying.spawn(trying.terminal_command(terminal, paths, name))
+                op.done_message = f"Opened a terminal with {name}. Nothing was installed."
+            except OSError as err:
+                op.done_message = f"Couldn’t open {name}: {err}"
+
+        self.queue.add(Operation(
+            title=f"Get {name} ready to try", run=run, on_done=finished, attr=pkg.attr, kind="try",
+            failed_message=f"Couldn’t get {name} ready to try",
+        ))
+        self.toast(f"Getting {name} ready…")
+        if self.detail_page is not None:
+            self.detail_page.update_state()
+
     def request_remove(self, item: InstalledPackage) -> None:
-        name = item.attr or item.name
-        if item.source == "system":
-            run = lambda on_line, on_progress: self.system.remove(item.attr, on_line, on_progress)  # noqa: E731
-            title = f"Remove {name} from the system"
-        else:
-            run = lambda on_line, on_progress: self.profile.remove(item.name, on_line, on_progress)  # noqa: E731
-            title = f"Remove {name}"
-        self.queue.add(Operation(title=title, run=run, attr=item.attr, done_message=f"Removed {name}",
-                                 failed_message=f"Couldn’t remove {name}"))
+        pkg = self.known.get(item.attr)
+        name = pkg.display_name if pkg else (item.attr or item.name)
+        backend = self.backend_for(item.source)
+        key = item.attr if item.source in ("system", "home") else item.name
+        run = lambda on_line, on_progress: backend.remove(key, on_line, on_progress)  # noqa: E731
+        where = {"system": " from the system", "home": " from Home Manager"}.get(item.source, "")
+        self.queue.add(Operation(title=f"Remove {name}{where}", run=run, attr=item.attr,
+                                 done_message=f"Removed {name}", failed_message=f"Couldn’t remove {name}"))
         self.toast(f"Removing {name}…")
         self._refresh_result_states()
         if self.detail_page is not None:
             self.detail_page.update_state()
 
     def confirm_remove(self, item: InstalledPackage, name: str) -> None:
-        where = "from the system. This rebuilds NixOS and asks for your password" if item.source == "system" else "for your user"
+        where = {
+            "system": "from the system. This rebuilds NixOS and asks for your password",
+            "home": "from your Home Manager configuration and runs home-manager switch",
+            "flatpak": "and deletes its Flatpak",
+        }.get(item.source, "for your user")
         dialog = Adw.AlertDialog(heading=f"Remove {name}?", body=f"This uninstalls it {where}.")
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("remove", "Remove")
@@ -726,10 +875,17 @@ class Window(Adw.ApplicationWindow):
         dialog.present(self)
 
     def find_app(self, pkg: Package | None):
-        """The installed desktop app for a package, matched on its main program, if any."""
+        """The installed desktop app for a package, matched on its main program or Flatpak id."""
         from gi.repository import Gio
 
-        if pkg is None or not pkg.main_program or pkg.attr not in self.installed:
+        if pkg is None or pkg.attr not in self.installed:
+            return None
+        if pkg.is_flatpak:
+            try:
+                return Gio.DesktopAppInfo.new(pkg.app_id + ".desktop")
+            except TypeError:
+                return None
+        if not pkg.main_program:
             return None
         for info in Gio.AppInfo.get_all():
             exe = info.get_executable() or ""
@@ -738,15 +894,16 @@ class Window(Adw.ApplicationWindow):
         return None
 
     def request_update(self, item: InstalledPackage) -> None:
-        """Update one package. System packages can only be updated with the whole system."""
-        if item.source == "system":
-            self.upgrade("system")
+        """Update one package. System and Home Manager packages update with the whole configuration."""
+        if item.source in ("system", "home"):
+            self.upgrade(item.source)
             return
         pkg = self.known.get(item.attr)
         name = pkg.display_name if pkg else (item.attr or item.name)
+        backend = self.backend_for(item.source)
         self.queue.add(Operation(
             title=f"Update {name}",
-            run=lambda on_line, on_progress: self.profile.upgrade(item.name, on_line, on_progress),
+            run=lambda on_line, on_progress: backend.upgrade(item.name, on_line, on_progress),
             attr=item.attr, done_message=f"Updated {name}", failed_message=f"Couldn’t update {name}",
         ))
         self._refresh_result_states()
@@ -754,12 +911,15 @@ class Window(Adw.ApplicationWindow):
             self.detail_page.update_state()
 
     def upgrade(self, target: str) -> None:
-        if target == "system":
-            self.queue.add(Operation(title="Update the system", run=self.system.upgrade_all,
-                                     done_message="System updated", failed_message="Couldn’t update the system"))
-        else:
-            self.queue.add(Operation(title="Update your packages", run=self.profile.upgrade_all,
-                                     done_message="Your packages are up to date", failed_message="Couldn’t update your packages"))
+        titles = {
+            "system": ("Update the system", "System updated", "Couldn’t update the system"),
+            "home": ("Update Home Manager packages", "Home Manager packages updated", "Couldn’t update Home Manager packages"),
+            "flatpak": ("Update Flatpak apps", "Flatpak apps are up to date", "Couldn’t update Flatpak apps"),
+            "profile": ("Update your packages", "Your packages are up to date", "Couldn’t update your packages"),
+        }
+        title, done, failed = titles[target]
+        self.queue.add(Operation(title=title, run=self.backend_for(target).upgrade_all,
+                                 done_message=done, failed_message=failed))
         self.toast("Updating…")
 
     def _on_queue_changed(self, queue) -> None:
@@ -791,7 +951,12 @@ class Window(Adw.ApplicationWindow):
             toast = Adw.Toast(title=GLib.markup_escape_text(message), button_label="Show details", timeout=10)
             toast.connect("button-clicked", lambda *_: self.show_activity())
             self.toasts.add_toast(toast)
-        self.reload_installed()
+        if op.kind == "change":
+            self.reload_installed()
+        if self.stack.get_visible_child_name() == "history":
+            self.history_view.refresh()
+        if self.detail_page is not None:
+            self.detail_page.update_state()
 
     # -- dialogs ----------------------------------------------------------------
 
@@ -805,7 +970,11 @@ class Window(Adw.ApplicationWindow):
         PreferencesDialog(self).present(self)
 
     def show_system_setup(self) -> None:
-        SystemSetupDialog(self.system).present(self)
+        target = self.settings.install_target
+        needs_home = self.home_available and not self.home_imported and (target == "home" or self.items["home"])
+        needs_system = self.system_available and not self.system_imported
+        backend = self.home if needs_home and not (needs_system and target == "system") else self.system
+        SystemSetupDialog(backend).present(self)
 
     def set_install_target(self, target: str) -> None:
         self.settings.install_target = target
@@ -859,7 +1028,9 @@ class PackageRow(Adw.ActionRow):
         self.package = pkg
         self.set_title(pkg.display_name)
         subtitle = pkg.summary or "No description"
-        if pkg.attr.lower() != pkg.display_name.lower():
+        if pkg.is_flatpak:
+            subtitle = f"{subtitle}  ·  Flathub"
+        elif pkg.attr.lower() != pkg.display_name.lower():
             subtitle = f"{subtitle}  ·  {pkg.attr}"
         self.set_subtitle(subtitle)
         self.set_subtitle_lines(2)
@@ -875,7 +1046,7 @@ class PackageRow(Adw.ActionRow):
         self.set_state(state)
 
     def set_state(self, state: str, progress: float | None = None) -> None:
-        for css in ("success", "accent", "badge", "update"):
+        for css in ("success", "accent", "badge", "update", "flathub"):
             self.badge.remove_css_class(css)
         if state == "installed":
             self.badge.set_label("Installed")
@@ -889,6 +1060,10 @@ class PackageRow(Adw.ActionRow):
             self.badge.add_css_class("accent")
         elif self.package.broken:
             self.badge.set_label("Broken")
+        elif self.package.is_flatpak:
+            self.badge.set_label("Flatpak")
+            self.badge.add_css_class("badge")
+            self.badge.add_css_class("flathub")
         else:
             self.badge.set_label("")
         self.badge.set_visible(bool(self.badge.get_label()))
@@ -912,7 +1087,7 @@ class InstalledRow(Adw.ActionRow):
         self.set_subtitle("  ·  ".join(parts))
         self.add_prefix(package_icon(pkg, item.attr or item.name, 32))
         if update:
-            if item.source == "profile":
+            if item.source in ("profile", "flatpak"):
                 update_button = Gtk.Button(label="Update", valign=Gtk.Align.CENTER)
                 update_button.add_css_class("suggested-action")
                 update_button.connect("clicked", lambda *_: window.request_update(item))
@@ -1017,19 +1192,35 @@ class DetailPage(Adw.NavigationPage):
         name.add_css_class("title-1")
         summary = Gtk.Label(label=pkg.summary or "No description", xalign=0, wrap=True)
         summary.add_css_class("title-4")
-        version = Gtk.Label(label=f"Version {pkg.version}" if pkg.version else pkg.attr, xalign=0)
-        version.add_css_class("dim-label")
+        self.version_label = Gtk.Label(label=self._version_text(), xalign=0, wrap=True)
+        self.version_label.add_css_class("dim-label")
 
         # Install controls: a button and, on NixOS, a choice of where to install.
         self.action_button = Gtk.Button(valign=Gtk.Align.CENTER)
         self.action_button.add_css_class("pill")
         self.action_button.connect("clicked", self._on_action)
-        self.target = Gtk.DropDown.new_from_strings([TARGET_LABELS["profile"], TARGET_LABELS["system"]])
+        self.targets = window.available_targets(pkg)
+        self.target = Gtk.DropDown.new_from_strings([TARGET_LABELS[t] for t in self.targets])
         self.target.set_valign(Gtk.Align.CENTER)
         self.target.set_tooltip_text("Where to install it")
-        self.target.set_selected(1 if window.settings.install_target == "system" else 0)
-        self.target.set_visible(window.system_available)
+        self.target.set_selected(self.targets.index(window.default_target(pkg)))
         self.target.connect("notify::selected", self._on_target_changed)
+        # Which nixpkgs to install from, for "just for me" installs.
+        stable = latest_stable_channel()
+        self.sources: list[tuple[str, str | None]] = [
+            ("Default version", None),
+            (f"Stable ({stable})", f"github:NixOS/nixpkgs/{stable}"),
+            ("Unstable", "github:NixOS/nixpkgs/nixos-unstable"),
+        ]
+        self.source_versions: dict[str, str] = {}
+        self.source = Gtk.DropDown.new_from_strings([label for label, _f in self.sources])
+        self.source.set_valign(Gtk.Align.CENTER)
+        self.source.set_tooltip_text("Which nixpkgs release to install from")
+        self.source.connect("notify::selected", self._on_source_changed)
+        self.try_button = Gtk.Button(label="Try It", valign=Gtk.Align.CENTER)
+        self.try_button.add_css_class("pill")
+        self.try_button.set_tooltip_text("Run it once without installing anything")
+        self.try_button.connect("clicked", lambda *_: window.try_package(pkg, self.selected_flake()))
         self.where_label = Gtk.Label(xalign=0, wrap=True)
         self.where_label.add_css_class("caption")
         self.where_label.add_css_class("dim-label")
@@ -1046,13 +1237,24 @@ class DetailPage(Adw.NavigationPage):
         controls.append(self.update_button)
         controls.append(self.open_button)
         controls.append(self.action_button)
+        controls.append(self.try_button)
         controls.append(self.target)
+        controls.append(self.source)
         controls.append(self.progress_button)
 
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
         text.append(name)
         text.append(summary)
-        text.append(version)
+        with window.catalog_lock:
+            self.rating = window.catalog.rating(pkg)
+        if self.rating is not None:
+            stars = Gtk.Label(
+                label=f"{stars_text(self.rating.average)}  {self.rating.average:.1f} · {sum(self.rating.stars):,} ratings",
+                xalign=0,
+            )
+            stars.add_css_class("rating-stars")
+            text.append(stars)
+        text.append(self.version_label)
         text.append(controls)
         self.progress_bar = Gtk.ProgressBar(visible=False, show_text=True, margin_top=4)
         text.append(self.progress_bar)
@@ -1081,6 +1283,15 @@ class DetailPage(Adw.NavigationPage):
         if pkg.screenshots:
             content.append(Screenshots(pkg.screenshots))
 
+        if pkg.is_flatpak:
+            note = Gtk.Label(
+                label="This app isn’t in nixpkgs, so it installs from Flathub as a Flatpak. "
+                      "Flatpak apps run in a sandbox and update separately from NixOS.",
+                xalign=0, wrap=True,
+            )
+            note.add_css_class("dim-label")
+            content.append(note)
+
         if pkg.about:
             about = Gtk.Label(label=pkg.about, xalign=0, wrap=True, selectable=True)
             content.append(about)
@@ -1089,8 +1300,15 @@ class DetailPage(Adw.NavigationPage):
         ):
             content.append(Gtk.Label(label=pkg.description, xalign=0, wrap=True, selectable=True))
 
+        if self.rating is not None and pkg.app_id:
+            content.append(ReviewsSection(pkg, self.rating, window))
+
         info = Adw.PreferencesGroup(title="Details")
-        self._info_row(info, "Attribute", pkg.attr, copy=True)
+        if pkg.is_flatpak:
+            self._info_row(info, "Flathub ID", pkg.app_id, copy=True)
+            self._info_row(info, "Developer", pkg.developer)
+        else:
+            self._info_row(info, "Attribute", pkg.attr, copy=True)
         self._info_row(info, "Version", pkg.version)
         self._info_row(info, "License", pkg.license)
         if pkg.homepage.startswith(("https://", "http://")):
@@ -1099,7 +1317,9 @@ class DetailPage(Adw.NavigationPage):
             self._link_row(info, "Package source", pkg.source_url)
         self._info_row(info, "Maintainers", ", ".join(pkg.maintainers))
         self._info_row(info, "Command", pkg.main_program)
-        self._info_row(info, "Try it without installing", f"nix run nixpkgs#{pkg.attr}" if pkg.main_program else f"nix shell nixpkgs#{pkg.attr}", copy=True)
+        if not pkg.is_flatpak:
+            self._info_row(info, "Try it from a terminal",
+                           f"nix run nixpkgs#{pkg.attr}" if pkg.main_program else f"nix shell nixpkgs#{pkg.attr}", copy=True)
         content.append(info)
 
         header = Adw.HeaderBar()
@@ -1141,52 +1361,100 @@ class DetailPage(Adw.NavigationPage):
         self.get_clipboard().set(text)
         self.window.toast("Copied")
 
+    def _version_text(self) -> str:
+        pkg = self.package
+        if not pkg.version:
+            return pkg.attr
+        return f"Version {pkg.version}" + (" on Flathub" if pkg.is_flatpak else "")
+
     def _selected_target(self) -> str:
-        if not self.window.system_available:
-            return "profile"
-        return "system" if self.target.get_selected() == 1 else "profile"
+        return self.targets[min(self.target.get_selected(), len(self.targets) - 1)]
+
+    def selected_flake(self) -> str | None:
+        if self._selected_target() != "profile":
+            return None
+        return self.sources[self.source.get_selected()][1]
 
     def _on_target_changed(self, *_):
-        self.window.set_install_target(self._selected_target())
+        if self._selected_target() != "flatpak":
+            self.window.set_install_target(self._selected_target())
         self.update_state()
+
+    def _on_source_changed(self, *_):
+        label, flake = self.sources[self.source.get_selected()]
+        if flake is None:
+            self.version_label.set_label(self._version_text())
+            return
+        name = label.split(" (")[0].lower()
+        if flake in self.source_versions:
+            self.version_label.set_label(f"Version {self.source_versions[flake]} in {name}")
+            return
+        self.version_label.set_label(f"Checking the version in {name}… (the first check downloads nixpkgs)")
+        pkg, window = self.package, self.window
+
+        def done(result):
+            if isinstance(result, Exception):
+                text = f"Couldn’t check the version in {name}"
+            else:
+                self.source_versions[flake] = result
+                text = f"Version {result} in {name}"
+            if self.sources[self.source.get_selected()][1] == flake:
+                self.version_label.set_label(text)
+
+        run_in_thread(lambda: window.profile.version_in(pkg.attr, flake), done)
 
     def update_state(self) -> None:
         attr = self.package.attr
-        installed = self.window.installed.get(attr, [])
-        working = attr in self.window.queue.pending_attrs()
+        window = self.window
+        installed = window.installed.get(attr, [])
+        working = attr in window.queue.pending_attrs()
+        op = window.queue.progress_for(attr)
+        busy = op is not None
+        target = self._selected_target()
         self.action_button.remove_css_class("suggested-action")
         self.action_button.remove_css_class("destructive-action")
         self.action_button.set_sensitive(not working)
-        self.progress_button.set_visible(working)
-        self.open_button.set_visible(not working and self.window.find_app(self.package) is not None)
-        update = None if working else self.window.update_for(attr)
+        self.progress_button.set_visible(busy)
+        self.open_button.set_visible(not working and window.find_app(self.package) is not None)
+        update = None if working else window.update_for(attr)
         self.update_button.set_visible(update is not None)
         if update is not None:
             self.update_button.set_label(f"Update to {update[1]}")
             self.update_button.add_css_class("suggested-action")
             self.open_button.remove_css_class("suggested-action")
-        op = self.window.queue.progress_for(attr) if working else None
-        self.progress_bar.set_visible(op is not None)
+        self.progress_bar.set_visible(busy)
         if op is not None:
             self.show_progress(op)
+        can_choose = not working and not installed
+        self.target.set_visible(can_choose and len(self.targets) > 1)
+        self.source.set_visible(can_choose and target == "profile")
+        self.try_button.set_visible(can_choose and not self.package.is_flatpak and not busy)
         if working:
             self.action_button.set_label("Working…")
-            self.target.set_visible(False)
             self.where_label.set_label("This can take a while for large packages.")
         elif installed:
             self.action_button.set_label("Remove")
             self.action_button.add_css_class("destructive-action")
-            self.target.set_visible(False)
-            places = sorted({"system-wide" if i.source == "system" else "for you" for i in installed})
+            places = sorted({SOURCE_LABELS[i.source].replace("Installed ", "").replace("Flatpak apps", "as a Flatpak")
+                             for i in installed})
             self.where_label.set_label("Installed " + " and ".join(places) + ".")
         else:
             self.action_button.set_label("Install")
             self.action_button.add_css_class("suggested-action")
-            self.target.set_visible(self.window.system_available)
-            if self._selected_target() == "system":
+            if busy:
+                self.where_label.set_label("Getting it ready to try. Nothing is installed.")
+            elif target == "flatpak":
+                self.where_label.set_label(
+                    "Installs it from Flathub for your user. No password needed."
+                    if window.flatpak_available else "Needs Flatpak, which isn’t set up yet. Install shows how."
+                )
+            elif target == "system":
                 self.where_label.set_label("Adds it to your NixOS configuration and rebuilds. Needs your password.")
+            elif target == "home":
+                self.where_label.set_label("Adds it to your Home Manager configuration and runs home-manager switch.")
             else:
-                self.where_label.set_label("Installs it into your own Nix profile. No password needed.")
+                self.where_label.set_label("Installs it into your own Nix profile. No password needed. "
+                                           "Try It runs it once without installing.")
 
     def show_progress(self, op: Operation) -> None:
         self.progress_bar.set_visible(True)
@@ -1218,7 +1486,7 @@ class DetailPage(Adw.NavigationPage):
             # Remove from the profile first if it is in both places; the next click removes the other.
             self.window.confirm_remove(sorted(installed, key=lambda i: i.source)[0], self.package.display_name)
         else:
-            self.window.request_install(self.package, self._selected_target())
+            self.window.request_install(self.package, self._selected_target(), self.selected_flake())
 
 
 class ActivityDialog(Adw.Dialog):
@@ -1283,33 +1551,88 @@ class PreferencesDialog(Adw.PreferencesDialog):
         page = Adw.PreferencesPage()
 
         installing = Adw.PreferencesGroup(title="Installing")
+        self.targets = [t for t in ("profile", "home", "system") if window.source_available(t)]
+        descriptions = {
+            "profile": "Just for me (Nix profile)",
+            "home": "Home Manager (home.nix)",
+            "system": "System-wide (NixOS configuration)",
+        }
         target = Adw.ComboRow(
             title="Install packages",
             subtitle="Where the Install button puts packages by default",
-            model=Gtk.StringList.new([
-                "Just for me (Nix profile)",
-                "System-wide (NixOS configuration)",
-            ]),
+            model=Gtk.StringList.new([descriptions[t] for t in self.targets]),
         )
-        target.set_selected(1 if window.settings.install_target == "system" else 0)
-        target.set_sensitive(window.system_available)
-        target.connect("notify::selected", lambda row, _p: window.set_install_target("system" if row.get_selected() == 1 else "profile"))
+        current = window.settings.install_target
+        target.set_selected(self.targets.index(current) if current in self.targets else 0)
+        target.set_sensitive(len(self.targets) > 1)
+        target.connect("notify::selected", lambda row, _p: window.set_install_target(self.targets[row.get_selected()]))
         installing.add(target)
 
         flake = Adw.EntryRow(title="Flake for “just for me” installs", text=window.settings.flake, show_apply_button=True)
         flake.connect("apply", self._on_flake_apply)
         installing.add(flake)
 
+        flathub = Adw.SwitchRow(
+            title="Show apps from Flathub",
+            subtitle="Offer Flathub apps that nixpkgs doesn’t have. They install as Flatpaks.",
+            active=window.settings.show_flathub,
+        )
+        flathub.connect("notify::active", self._on_flathub_toggled)
+        installing.add(flathub)
+        page.add(installing)
+
         if window.system_available:
+            system = Adw.PreferencesGroup(
+                title="NixOS configuration",
+                description="Where system-wide installs are written. A folder with a flake.nix is rebuilt as a flake.",
+            )
+            folder = Adw.EntryRow(title="Configuration folder", text=window.settings.system_config_dir,
+                                  show_apply_button=True)
+            folder.connect("apply", self._on_system_dir_apply)
+            system.add(folder)
+            host = Adw.EntryRow(title="Flake host name (empty means this computer’s)", text=window.settings.flake_host,
+                                show_apply_button=True)
+            host.connect("apply", self._on_host_apply)
+            system.add(host)
             setup = Adw.ActionRow(
                 title="System-wide setup",
-                subtitle="Imported in your configuration" if window.system_imported else "Not imported yet",
+                subtitle=("Imported in your configuration" if window.system_imported else "Not imported yet")
+                + (" · flake" if window.system.uses_flake else ""),
                 activatable=True,
             )
             setup.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
             setup.connect("activated", lambda *_: SystemSetupDialog(window.system).present(self))
-            installing.add(setup)
-        page.add(installing)
+            system.add(setup)
+            page.add(system)
+
+        if window.home_available:
+            home = Adw.PreferencesGroup(title="Home Manager")
+            home_dir = Adw.EntryRow(title="Configuration folder (empty means ~/.config/home-manager)",
+                                    text=window.settings.home_manager_dir, show_apply_button=True)
+            home_dir.connect("apply", self._on_home_dir_apply)
+            home.add(home_dir)
+            setup = Adw.ActionRow(
+                title="Home Manager setup",
+                subtitle="Imported in your configuration" if window.home_imported else "Not imported yet",
+                activatable=True,
+            )
+            setup.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            setup.connect("activated", lambda *_: SystemSetupDialog(window.home).present(self))
+            home.add(setup)
+            page.add(home)
+
+        notifications = Adw.PreferencesGroup(title="Updates")
+        system_timer = updates.managed_by_system()
+        background = Adw.SwitchRow(
+            title="Check for updates in the background",
+            subtitle=("Turned on in your NixOS configuration" if system_timer else
+                      "Once a day, with a notification when something new is available"),
+            active=system_timer or updates.timer_enabled(),
+            sensitive=not system_timer,
+        )
+        background.connect("notify::active", self._on_background_toggled)
+        notifications.add(background)
+        page.add(notifications)
 
         catalog = Adw.PreferencesGroup(
             title="Package list",
@@ -1328,12 +1651,61 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
         self.add(page)
 
+    def _saved(self, text: str = "Saved") -> None:
+        self.window.settings.save()
+        self.add_toast(Adw.Toast(title=GLib.markup_escape_text(text)))
+
     def _on_flake_apply(self, row) -> None:
         value = row.get_text().strip() or "nixpkgs"
         self.window.settings.flake = value
-        self.window.settings.save()
         self.window.profile.flake = value
-        self.add_toast(Adw.Toast(title="Saved"))
+        self._saved()
+
+    def _on_flathub_toggled(self, row, _pspec) -> None:
+        self.window.settings.show_flathub = row.get_active()
+        self._saved()
+        self.window._on_search_changed(self.window.search_entry)
+
+    def _on_system_dir_apply(self, row) -> None:
+        import os
+
+        value = os.path.expanduser(row.get_text().strip()) or "/etc/nixos"
+        if not os.path.isabs(value) or not os.path.isdir(value):
+            self.add_toast(Adw.Toast(title="That folder doesn’t exist"))
+            return
+        self.window.settings.system_config_dir = value
+        self.window.system.configure(value, self.window.settings.flake_host)
+        self._saved()
+        self.window.reload_installed()
+
+    def _on_host_apply(self, row) -> None:
+        value = row.get_text().strip()
+        if value and not FLAKE_HOST_RE.match(value):
+            self.add_toast(Adw.Toast(title="Use only letters, numbers, dots, dashes and underscores"))
+            return
+        self.window.settings.flake_host = value
+        self.window.system.configure(self.window.settings.system_config_dir, value)
+        self._saved()
+
+    def _on_home_dir_apply(self, row) -> None:
+        self.window.settings.home_manager_dir = row.get_text().strip()
+        self.window.home.configure(self.window.settings.home_manager_dir)
+        self._saved()
+        self.window.reload_installed()
+
+    def _on_background_toggled(self, row, _pspec) -> None:
+        if updates.managed_by_system():
+            return
+        try:
+            if row.get_active():
+                updates.enable_timer()
+                text = "You’ll get a notification when updates are available"
+            else:
+                updates.disable_timer()
+                text = "Background checks turned off"
+        except OSError as err:
+            text = f"Couldn’t change background checks: {err}"
+        self.add_toast(Adw.Toast(title=GLib.markup_escape_text(text)))
 
     def _on_channel_apply(self, row) -> None:
         self.window.settings.channel = row.get_text().strip()
@@ -1343,10 +1715,14 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
 
 class SystemSetupDialog(Adw.Dialog):
-    SNIPPET = "imports = [ ./nix-packages-gui.nix ];"
+    """How to import the app's managed file into a NixOS or Home Manager configuration."""
 
-    def __init__(self, system: SystemBackend):
-        super().__init__(title="Set up system-wide installs", content_width=560)
+    def __init__(self, backend):
+        home = backend.source == "home"
+        super().__init__(title="Set up Home Manager installs" if home else "Set up system-wide installs",
+                         content_width=560)
+        name = backend.managed_file.name
+        snippet = f"imports = [ ./{name} ];"
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for side in ("top", "bottom", "start", "end"):
             getattr(body, f"set_margin_{side}")(24)
@@ -1355,28 +1731,30 @@ class SystemSetupDialog(Adw.Dialog):
             label = Gtk.Label(label=text, xalign=0, wrap=True)
             body.append(label)
 
+        command = "home-manager switch" if home else "nixos-rebuild switch"
         para(
-            f"When you install something system-wide, this app writes it into {system.managed_file} "
-            "and runs nixos-rebuild switch. Your own configuration needs to import that file once."
+            f"When you install something {'with Home Manager' if home else 'system-wide'}, this app writes it into "
+            f"{backend.managed_file} and runs {command}. Your own configuration needs to import that file once."
         )
-        para("Add this line to /etc/nixos/configuration.nix, or to the module list in your flake:")
-        code = Gtk.Label(label=self.SNIPPET, xalign=0, selectable=True)
+        main_file = "home.nix" if home else "configuration.nix"
+        para(f"Add this line to {backend.config_dir / main_file}, or to the module list in your flake:")
+        code = Gtk.Label(label=snippet, xalign=0, selectable=True)
         code.add_css_class("monospace")
         code.add_css_class("card")
-        for side in ("top", "bottom", "start", "end"):
-            getattr(code, f"set_margin_{side}")(0)
         code_box = Gtk.Box(spacing=6)
         code_box.append(code)
         copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy", valign=Gtk.Align.CENTER)
         copy.add_css_class("flat")
-        copy.connect("clicked", lambda *_: self.get_clipboard().set(self.SNIPPET))
+        copy.connect("clicked", lambda *_: self.get_clipboard().set(snippet))
         code_box.append(copy)
         body.append(code_box)
         para(
-            "If your configuration already has an imports list, add ./nix-packages-gui.nix to it instead. "
-            "Install one package system-wide first so the file exists, then add the import and the package "
+            f"If your configuration already has an imports list, add ./{name} to it instead. "
+            "Install one package first so the file exists, then add the import and the package "
             "will appear after the next rebuild."
         )
+        if getattr(backend, "uses_flake", False) or (backend.config_dir / "flake.nix").exists():
+            para("Your configuration is a flake. The app adds the file to git for you, so the flake can see it.")
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(Adw.HeaderBar())
         toolbar.set_content(body)

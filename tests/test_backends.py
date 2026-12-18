@@ -94,7 +94,7 @@ def test_system_backend_reads_and_detects_import(tmp_path):
 
 def test_system_apply_command(monkeypatch):
     monkeypatch.setattr(backends, "find_helper", lambda: "/nix/store/x/bin/nix-packages-gui-helper")
-    assert SystemBackend().apply_command(["vlc", "firefox"]) == ["pkexec", "/nix/store/x/bin/nix-packages-gui-helper", "apply", "firefox", "vlc"]
+    assert SystemBackend().apply_command(["vlc", "firefox"]) == ["pkexec", "/nix/store/x/bin/nix-packages-gui-helper", "apply", "--", "firefox", "vlc"]
 
 
 def test_helper_apply_success_and_rollback(tmp_path):

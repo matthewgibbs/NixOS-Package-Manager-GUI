@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
 CHANNEL_URL = "https://channels.nixos.org/{channel}/packages.json.br"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 NIXOS_PLATFORMS = ("x86_64-linux", "aarch64-linux", "i686-linux", "riscv64-linux", "armv7l-linux")
 
@@ -82,6 +82,17 @@ def detect_channel(version_output: str | None = None) -> str:
     return f"nixos-{match.group(1)}"
 
 
+def latest_stable_channel(today: time.struct_time | None = None) -> str:
+    """The newest stable NixOS release: YY.05 ships at the end of May, YY.11 at the end of November."""
+    today = today or time.localtime()
+    year = today.tm_year % 100
+    if today.tm_mon == 12:
+        return f"nixos-{year:02d}.11"
+    if today.tm_mon >= 6:
+        return f"nixos-{year:02d}.05"
+    return f"nixos-{year - 1:02d}.11"
+
+
 @dataclass
 class Package:
     attr: str
@@ -105,6 +116,13 @@ class Package:
     icon_url: str = ""
     screenshots: list[str] = field(default_factory=list)
     categories: list[str] = field(default_factory=list)
+    origin: str = "nixpkgs"
+    """"nixpkgs", or "flathub" for a Flathub app that nixpkgs doesn't have."""
+    developer: str = ""
+
+    @property
+    def is_flatpak(self) -> bool:
+        return self.origin == "flathub"
 
     @property
     def summary(self) -> str:
@@ -231,8 +249,25 @@ def iter_packages_json(stream) -> Iterator[Package]:
         yield package_from_json(attr, data)
 
 
-_APP_COLUMNS = "app_id, app_name, app_summary, icon_url, screenshots, categories"
-_FROM = "packages LEFT JOIN app_match USING (attr) LEFT JOIN apps USING (app_id)"
+_APP_COLUMNS = "app_id, app_name, app_summary, icon_url, screenshots, categories, origin, developer"
+# Every nixpkgs package (with its Flathub app data when matched), plus the Flathub
+# apps that no package matched, which install as Flatpaks.
+_ENTRIES_VIEW = """
+CREATE VIEW entries AS
+  SELECT p.attr, p.pname, p.version, p.description, p.long_description, p.homepage, p.license,
+         p.unfree, p.broken, p.insecure, p.main_program, p.maintainers, p.platforms, p.position, p.library,
+         a.app_id, a.app_name, a.app_summary, a.icon_url, a.screenshots, a.categories,
+         'nixpkgs' AS origin, a.developer
+    FROM packages p LEFT JOIN app_match m ON m.attr = p.attr LEFT JOIN apps a ON a.app_id = m.app_id
+  UNION ALL
+  SELECT 'flathub:' || a.app_id, a.app_id, a.version, a.app_summary, a.description, a.app_homepage,
+         CASE WHEN a.license LIKE 'LicenseRef-proprietary%' THEN 'Proprietary' ELSE a.license END,
+         a.proprietary, 0, 0, '', '[]', '[]', '', 0,
+         a.app_id, a.app_name, a.app_summary, a.icon_url, a.screenshots, a.categories,
+         'flathub', a.developer
+    FROM apps a WHERE a.app_id NOT IN (SELECT app_id FROM app_match)
+"""
+_FROM = "entries"
 
 _COLUMNS = (
     "attr, pname, version, description, long_description, homepage, license, "
@@ -298,11 +333,15 @@ class Catalog:
             CREATE INDEX packages_pname ON packages (pname COLLATE NOCASE);
             CREATE TABLE apps (
                 app_id TEXT PRIMARY KEY, app_name TEXT, app_summary TEXT, app_homepage TEXT,
-                icon_url TEXT, screenshots TEXT, categories TEXT
+                icon_url TEXT, screenshots TEXT, categories TEXT,
+                description TEXT, license TEXT, developer TEXT, version TEXT, proprietary INTEGER
             );
             CREATE TABLE app_match (attr TEXT PRIMARY KEY, app_id TEXT);
+            CREATE INDEX app_match_app ON app_match (app_id);
+            CREATE TABLE ratings (key TEXT PRIMARY KEY, stars TEXT, total INTEGER);
             """
         )
+        db.executescript(_ENTRIES_VIEW)
 
     def build(self, packages: Iterable[Package], channel: str = "", progress: ProgressCallback | None = None) -> int:
         """Replace the database with the given packages. Returns how many were stored."""
@@ -361,7 +400,50 @@ class Catalog:
             stream = io.BufferedReader(_BrotliStream(tmp), 1 << 20)
             count = self.build(iter_packages_json(stream), channel=channel, progress=progress)
         self.refresh_apps(progress)
+        self.refresh_ratings(progress)
         return count
+
+    def refresh_ratings(self, progress: ProgressCallback | None = None, url: str | None = None) -> int:
+        """Download star ratings from ODRS. Failure only costs the stars."""
+        from . import odrs
+
+        if progress:
+            progress("Getting ratings", None)
+        try:
+            ratings = odrs.download_ratings(url or odrs.RATINGS_URL)
+        except Exception as err:  # network or JSON trouble: keep going without
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO info VALUES ('ratings_error', ?)", (str(err),))
+            return 0
+        return self.set_ratings(ratings)
+
+    def set_ratings(self, ratings) -> int:
+        with self.db:
+            self.db.execute("DELETE FROM ratings")
+            self.db.executemany(
+                "INSERT OR REPLACE INTO ratings VALUES (?, ?, ?)",
+                [(key, json.dumps(stars), total) for key, stars, total in ratings],
+            )
+        return len(ratings)
+
+    def rating(self, pkg: "Package"):
+        """The ODRS rating for a package, from whichever of its ids has the most ratings."""
+        from .odrs import MIN_RATINGS, Rating, candidate_keys
+
+        keys = candidate_keys(pkg.app_id, pkg.main_program, pkg.pname if not pkg.is_flatpak else "")
+        if not keys or not pkg.app_id:
+            return None  # only rate known desktop apps; CLI names collide too easily
+        try:
+            rows = self.db.execute(
+                f"SELECT key, stars, total FROM ratings WHERE key IN ({','.join('?' * len(keys))})", keys
+            ).fetchall()
+        except sqlite3.DatabaseError:
+            return None
+        if not rows:
+            return None
+        best = max(rows, key=lambda r: r["total"])
+        rating = Rating(stars=json.loads(best["stars"]), total=best["total"])
+        return rating if sum(rating.stars) >= MIN_RATINGS else None
 
     def refresh_apps(self, progress: ProgressCallback | None = None, url: str | None = None) -> int:
         """Download Flathub's app catalogue and match it. Failure only costs icons."""
@@ -396,6 +478,8 @@ class Catalog:
             icon_url=row["icon_url"] or "",
             screenshots=json.loads(row["screenshots"] or "[]"),
             categories=json.loads(row["categories"] or "[]"),
+            origin=row["origin"] or "nixpkgs",
+            developer=row["developer"] or "",
         )
 
     def _select(self, where: str, params: Sequence = (), tail: str = "") -> list[Package]:
@@ -408,15 +492,15 @@ class Catalog:
 
     def app_count(self) -> int:
         try:
-            return self.db.execute("SELECT count(*) FROM app_match").fetchone()[0]
+            return self.db.execute("SELECT count(*) FROM apps").fetchone()[0]
         except sqlite3.DatabaseError:
             return 0
 
-    def in_category(self, key: str, limit: int = 500) -> list[Package]:
+    def in_category(self, key: str, limit: int = 500, flathub: bool = True) -> list[Package]:
         """Desktop apps in one of appstream.CATEGORIES, alphabetically."""
         return self._select(
-            "categories LIKE ? AND broken = 0", [f'%"{key}"%'],
-            "ORDER BY lower(app_name), length(attr) LIMIT " + str(int(limit)),
+            f"categories LIKE ? AND broken = 0 {'' if flathub else 'AND origin = ' + repr('nixpkgs')}", [f'%"{key}"%'],
+            "ORDER BY lower(app_name), origin = 'flathub', length(attr) LIMIT " + str(int(limit)),
         )
 
     def set_apps(self, apps: list) -> int:
@@ -428,23 +512,24 @@ class Catalog:
             for r in self.db.execute("SELECT attr, pname, homepage FROM packages WHERE library = 0")
         ]
         matches = match_apps(rows, apps)
-        wanted = set(matches.values())
         with self.db:
             self.db.execute("DELETE FROM apps")
             self.db.execute("DELETE FROM app_match")
+            # Keep every app: the unmatched ones can be installed from Flathub.
             self.db.executemany(
-                "INSERT OR REPLACE INTO apps VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO apps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (a.app_id, a.name, a.summary, a.homepage, a.icon_url,
-                     json.dumps(a.screenshots), json.dumps(a.categories))
-                    for a in apps if a.app_id in wanted
+                     json.dumps(a.screenshots), json.dumps(a.categories),
+                     a.description, a.license, a.developer, a.version, int(a.proprietary))
+                    for a in apps
                 ],
             )
             self.db.executemany("INSERT INTO app_match VALUES (?, ?)", list(matches.items()))
             self.db.execute("INSERT OR REPLACE INTO info VALUES ('apps_updated', ?)", (str(int(time.time())),))
         return len(matches)
 
-    def search(self, query: str, limit: int = 200, include_libraries: bool = False) -> list[Package]:
+    def search(self, query: str, limit: int = 200, include_libraries: bool = False, flathub: bool = True) -> list[Package]:
         """Find packages whose name, attribute or description contain every word of ``query``.
 
         Results are ranked: exact name matches first, then names that start with
@@ -478,10 +563,12 @@ class Catalog:
         words_in_name = " + ".join("(lower(attr) LIKE ? ESCAPE '\\')" for _ in words)
         params_rank += like
         # Known desktop apps come before command-line tools within each tier.
+        # Flathub-only apps follow nixpkgs packages of the same rank.
+        filters = ("" if include_libraries else " AND library = 0") + ("" if flathub else " AND origin = 'nixpkgs'")
         return self._select(
-            f"{where} {'' if include_libraries else 'AND library = 0'}",
+            f"{where}{filters}",
             params + params_rank + [limit],
-            f"ORDER BY {rank}, app_id IS NULL, {words_in_name} DESC, instr(attr, '.') > 0, broken, length(attr), attr LIMIT ?",
+            f"ORDER BY {rank}, app_id IS NULL, origin = 'flathub', {words_in_name} DESC, instr(attr, '.') > 0, broken, length(attr), attr LIMIT ?",
         )
 
 

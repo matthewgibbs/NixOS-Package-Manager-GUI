@@ -21,6 +21,14 @@ class Settings:
     """Flake that `nix profile` installs from."""
     channel: str = ""
     """Channel the catalog is downloaded from. Empty means detect from the system."""
+    system_config_dir: str = "/etc/nixos"
+    """Folder holding the NixOS configuration (and flake.nix, if it is a flake)."""
+    flake_host: str = ""
+    """nixosConfigurations name to rebuild. Empty means this computer's host name."""
+    home_manager_dir: str = ""
+    """Home Manager configuration folder. Empty means ~/.config/home-manager."""
+    show_flathub: bool = True
+    """Also list Flathub apps that nixpkgs doesn't have."""
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Settings":
@@ -29,8 +37,8 @@ class Settings:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
             return cls()
-        known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known and isinstance(v, str)})
+        types = {f.name: type(f.default) for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in types and isinstance(v, types[k])})
 
     def save(self, path: Path | None = None) -> None:
         path = path or config_path()
