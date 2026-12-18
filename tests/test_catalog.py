@@ -1,0 +1,107 @@
+import io
+import json
+
+import brotli
+
+from nix_packages_gui.catalog import (
+    Catalog,
+    _BrotliStream,
+    detect_channel,
+    iter_packages_json,
+    package_from_json,
+)
+
+SAMPLE = {
+    "version": 2,
+    "packages": {
+        "firefox": {
+            "pname": "firefox", "version": "130.0",
+            "meta": {
+                "description": "Web browser built from Firefox source tree",
+                "homepage": "http://www.mozilla.com/en-US/firefox/",
+                "license": {"spdxId": "MPL-2.0"},
+                "mainProgram": "firefox",
+                "maintainers": [{"name": "Jane", "github": "jane"}],
+                "platforms": ["x86_64-linux", "aarch64-linux"],
+                "position": "pkgs/applications/networking/browsers/firefox/wrapper.nix:12",
+            },
+        },
+        "firefox-esr": {"pname": "firefox-esr", "version": "128.0", "meta": {"description": "Web browser, extended support release"}},
+        "librewolf": {"pname": "librewolf", "version": "1", "meta": {"description": "Fork of Firefox focused on privacy"}},
+        "python3Packages.firefox-helper": {"pname": "firefox-helper", "version": "1", "meta": {"description": "Helper"}},
+        "steam": {
+            "pname": "steam", "version": "1.0",
+            "meta": {"description": "Digital distribution platform", "unfree": True,
+                     "license": [{"fullName": "Unfree"}], "homepage": ["https://store.steampowered.com/", "x"]},
+        },
+        "oldthing": {"pname": "oldthing", "version": "0.1", "meta": {"broken": True, "insecure": True, "description": "100% old_stuff"}},
+    },
+}
+
+
+def make_catalog(tmp_path):
+    cat = Catalog(tmp_path / "c.sqlite")
+    stream = io.BytesIO(json.dumps(SAMPLE).encode())
+    cat.build(iter_packages_json(stream), channel="nixos-test")
+    return cat
+
+
+def test_detect_channel():
+    assert detect_channel("25.11.20251201.abcdef (Xantusia)\n") == "nixos-25.11"
+    assert detect_channel("26.05pre123456.abcdef (Yarara)") == "nixos-unstable"
+    assert detect_channel("") == "nixpkgs-unstable"
+
+
+def test_package_from_json_fields():
+    pkg = package_from_json("steam", SAMPLE["packages"]["steam"])
+    assert pkg.unfree
+    assert pkg.license == "Unfree"
+    assert pkg.homepage == "https://store.steampowered.com/"
+    ff = package_from_json("firefox", SAMPLE["packages"]["firefox"])
+    assert ff.maintainers == ["Jane"]
+    assert ff.source_url.endswith("firefox/wrapper.nix#L12")
+    assert ff.supports("x86_64-linux") and not ff.supports("riscv64-linux")
+
+
+def test_build_and_get(tmp_path):
+    cat = make_catalog(tmp_path)
+    assert cat.is_ready()
+    assert cat.count() == 6
+    assert cat.info("channel") == "nixos-test"
+    pkg = cat.get("firefox")
+    assert pkg.license == "MPL-2.0"
+    assert pkg.platforms == ["x86_64-linux", "aarch64-linux"]
+    assert cat.get("nope") is None
+
+
+def test_search_ranking(tmp_path):
+    cat = make_catalog(tmp_path)
+    attrs = [p.attr for p in cat.search("firefox")]
+    # exact match first, then prefix, top-level before nested, description matches last
+    assert attrs[0] == "firefox"
+    assert attrs[1] == "firefox-esr"
+    assert attrs.index("python3Packages.firefox-helper") < attrs.index("librewolf")
+    assert attrs[-1] == "librewolf"
+
+
+def test_search_all_words_and_case(tmp_path):
+    cat = make_catalog(tmp_path)
+    assert [p.attr for p in cat.search("WEB extended")] == ["firefox-esr"]
+    assert cat.search("   ") == []
+
+
+def test_search_escapes_like_wildcards(tmp_path):
+    cat = make_catalog(tmp_path)
+    assert [p.attr for p in cat.search("100%")] == ["oldthing"]
+    assert [p.attr for p in cat.search("old_stuff")] == ["oldthing"]
+    assert cat.search("%") == [] or all("%" in (p.description + p.attr) for p in cat.search("%"))
+
+
+def test_not_ready_when_missing(tmp_path):
+    assert not Catalog(tmp_path / "missing.sqlite").is_ready()
+
+
+def test_brotli_stream_roundtrip():
+    raw = json.dumps(SAMPLE).encode()
+    stream = io.BufferedReader(_BrotliStream(io.BytesIO(brotli.compress(raw))), 1024)
+    assert [p.attr for p in iter_packages_json(stream)] == list(SAMPLE["packages"])
