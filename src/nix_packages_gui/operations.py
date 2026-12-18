@@ -22,6 +22,8 @@ class Operation:
     status: str = "queued"  # queued, running, done, failed
     started: float = 0.0
     attr: str = ""
+    done_message: str = ""
+    failed_message: str = ""
 
 
 class OperationQueue(GObject.Object):

@@ -22,11 +22,33 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 CHANNEL_URL = "https://channels.nixos.org/{channel}/packages.json.br"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 NIXOS_PLATFORMS = ("x86_64-linux", "aarch64-linux", "i686-linux", "riscv64-linux", "armv7l-linux")
 
 CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+# Package sets that hold libraries, plugins and language packages rather than
+# applications. Search hides them unless asked, so "requests" or "hello" don't
+# return dozens of near-identical entries.
+LIBRARY_SET_RE = re.compile(
+    r"^(python\d*Packages|python\d+|pypy\d*Packages|haskellPackages|haskell|rPackages|perl\d*Packages"
+    r"|nodePackages\w*|ocamlPackages\w*|lua\d*Packages|luajitPackages|emacsPackages|vimPlugins"
+    r"|rubyPackages\w*|php\d*Extensions|php\d*Packages|coqPackages\w*|idrisPackages|juliaPackages"
+    r"|texlivePackages|beamPackages|beam\w*Packages|chickenPackages\w*|sbclPackages|eclPackages"
+    r"|clispPackages|akkuPackages|elmPackages|octavePackages|tclPackages|typstPackages|rocmPackages\w*"
+    r"|linuxPackages\w*|linuxKernel|dotnetCorePackages|qt\d+|libsForQt5|vdrPlugins|kodiPackages"
+    r"|gimpPlugins|obs-studio-plugins|vscode-extensions|tree-sitter-grammars|androidenv|darwin"
+    r"|pkgs\w+|haxePackages|dhallPackages|nimPackages|gnuradio\w*Packages|mpvScripts|hunspellDicts"
+    r"|aspellDicts|wordpressPackages|fishPlugins|zshPlugins|tmuxPlugins|terraform-providers|nltk-data|lispPackages\w*)$"
+)
+
+
+def is_library(attr: str) -> bool:
+    """Whether ``attr`` lives in a set of libraries or plugins (see LIBRARY_SET_RE)."""
+    head, dot, _ = attr.partition(".")
+    return bool(dot) and bool(LIBRARY_SET_RE.match(head))
+
 
 ProgressCallback = Callable[[str, float | None], None]
 
@@ -79,7 +101,25 @@ class Package:
 
     @property
     def display_name(self) -> str:
-        return self.pname or self.attr
+        """A friendly name: "mpv" rather than "mpv-with-scripts", "requests" not the full attr."""
+        short = self.attr.rsplit(".", 1)[-1]
+        if not self.pname or (self.pname.lower().startswith(short.lower() + "-") and short):
+            return short
+        return self.pname
+
+    @property
+    def about(self) -> str:
+        """The long description with nixpkgs' hard line wraps joined back into paragraphs."""
+        paragraphs = re.split(r"\n\s*\n", self.long_description.strip())
+        out = []
+        for para in paragraphs:
+            lines = [l.strip() for l in para.splitlines()]
+            # Keep lists and indented blocks as they are; join ordinary wrapped prose.
+            if any(l.startswith(("-", "*", "•")) or re.match(r"\d+[.)] ", l) for l in lines):
+                out.append("\n".join(lines))
+            else:
+                out.append(" ".join(l for l in lines if l))
+        return "\n\n".join(p for p in out if p)
 
     @property
     def source_url(self) -> str:
@@ -179,7 +219,7 @@ def iter_packages_json(stream) -> Iterator[Package]:
 
 _COLUMNS = (
     "attr, pname, version, description, long_description, homepage, license, "
-    "unfree, broken, insecure, main_program, maintainers, platforms, position"
+    "unfree, broken, insecure, main_program, maintainers, platforms, position, library"
 )
 
 
@@ -235,7 +275,8 @@ class Catalog:
                 pname TEXT, version TEXT, description TEXT, long_description TEXT,
                 homepage TEXT, license TEXT,
                 unfree INTEGER, broken INTEGER, insecure INTEGER,
-                main_program TEXT, maintainers TEXT, platforms TEXT, position TEXT
+                main_program TEXT, maintainers TEXT, platforms TEXT, position TEXT,
+                library INTEGER
             );
             CREATE INDEX packages_pname ON packages (pname COLLATE NOCASE);
             """
@@ -255,16 +296,17 @@ class Catalog:
                     pkg.attr, pkg.pname, pkg.version, pkg.description, pkg.long_description,
                     pkg.homepage, pkg.license, int(pkg.unfree), int(pkg.broken), int(pkg.insecure),
                     pkg.main_program, json.dumps(pkg.maintainers), json.dumps(pkg.platforms), pkg.position,
+                    int(is_library(pkg.attr)),
                 )
             )
             n += 1
             if len(batch) >= 5000:
-                db.executemany(f"INSERT OR REPLACE INTO packages ({_COLUMNS}) VALUES ({','.join('?' * 14)})", batch)
+                db.executemany(f"INSERT OR REPLACE INTO packages ({_COLUMNS}) VALUES ({','.join('?' * 15)})", batch)
                 batch.clear()
                 if progress:
                     progress(f"Indexed {n:,} packages", None)
         if batch:
-            db.executemany(f"INSERT OR REPLACE INTO packages ({_COLUMNS}) VALUES ({','.join('?' * 14)})", batch)
+            db.executemany(f"INSERT OR REPLACE INTO packages ({_COLUMNS}) VALUES ({','.join('?' * 15)})", batch)
         db.executemany(
             "INSERT INTO info (key, value) VALUES (?, ?)",
             [("schema", str(SCHEMA_VERSION)), ("channel", channel), ("updated", str(int(time.time())))],
@@ -316,7 +358,7 @@ class Catalog:
         row = self.db.execute(f"SELECT {_COLUMNS} FROM packages WHERE attr = ?", (attr,)).fetchone()
         return self._row_to_package(row) if row else None
 
-    def search(self, query: str, limit: int = 200) -> list[Package]:
+    def search(self, query: str, limit: int = 200, include_libraries: bool = False) -> list[Package]:
         """Find packages whose name, attribute or description contain every word of ``query``.
 
         Results are ranked: exact name matches first, then names that start with
@@ -350,7 +392,7 @@ class Catalog:
         params_rank += like
         sql = f"""
             SELECT {_COLUMNS} FROM packages
-            WHERE {where}
+            WHERE {where} {"" if include_libraries else "AND library = 0"}
             ORDER BY {rank}, {words_in_name} DESC, instr(attr, '.') > 0, broken, length(attr), attr
             LIMIT ?
         """

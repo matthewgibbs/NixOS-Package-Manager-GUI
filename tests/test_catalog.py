@@ -80,7 +80,7 @@ def test_search_ranking(tmp_path):
     # exact match first, then prefix, top-level before nested, description matches last
     assert attrs[0] == "firefox"
     assert attrs[1] == "firefox-esr"
-    assert attrs.index("python3Packages.firefox-helper") < attrs.index("librewolf")
+    assert "python3Packages.firefox-helper" not in attrs
     assert attrs[-1] == "librewolf"
 
 
@@ -112,3 +112,32 @@ def test_refresh_rejects_bad_channel(tmp_path):
 
     with pytest.raises(ValueError):
         Catalog(tmp_path / "c.sqlite").refresh("../../evil")
+
+
+def test_display_name_prefers_short_attr():
+    from nix_packages_gui.catalog import Package
+
+    assert Package(attr="mpv", pname="mpv-with-scripts", version="1").display_name == "mpv"
+    assert Package(attr="kdePackages.kate", pname="kate", version="1").display_name == "kate"
+    assert Package(attr="firefox-esr", pname="firefox-esr", version="1").display_name == "firefox-esr"
+    assert Package(attr="foo", pname="", version="1").display_name == "foo"
+
+
+def test_about_rejoins_wrapped_lines():
+    from nix_packages_gui.catalog import Package
+
+    pkg = Package(attr="a", pname="a", version="1",
+                  long_description="Line one\ncontinues here.\n\nFeatures:\n- fast\n- small\n")
+    assert pkg.about == "Line one continues here.\n\nFeatures:\n- fast\n- small"
+
+
+def test_libraries_hidden_unless_asked(tmp_path):
+    from nix_packages_gui.catalog import is_library
+
+    assert is_library("python3Packages.firefox-helper")
+    assert is_library("rPackages.hellorust")
+    assert not is_library("kdePackages.kate")
+    assert not is_library("firefox")
+    cat = make_catalog(tmp_path)
+    assert "python3Packages.firefox-helper" not in [p.attr for p in cat.search("firefox")]
+    assert "python3Packages.firefox-helper" in [p.attr for p in cat.search("firefox", include_libraries=True)]

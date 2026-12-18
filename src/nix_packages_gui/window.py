@@ -81,6 +81,7 @@ class Window(Adw.ApplicationWindow):
         super().__init__(**kwargs)
         self.set_title(APP_NAME)
         self.set_default_size(980, 720)
+        self.set_size_request(360, 294)  # lets the narrow (phone) layout kick in cleanly
 
         self.settings = Settings.load()
         self.catalog = Catalog()
@@ -133,7 +134,7 @@ class Window(Adw.ApplicationWindow):
         self.activity_button.set_visible(False)
         header.pack_start(self.activity_button)
 
-        menu = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Main menu")
+        menu = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Main menu", primary=True)
         model = Gio_menu(
             [
                 ("Refresh package list", "win.refresh-catalog"),
@@ -237,27 +238,38 @@ class Window(Adw.ApplicationWindow):
         self.results_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.results_list.add_css_class("boxed-list")
         self.results_list.connect("row-activated", self._on_result_activated)
-        self.results_caption = Gtk.Label(xalign=0)
+        self.results_caption = Gtk.Label(xalign=0, hexpand=True, wrap=True)
         self.results_caption.add_css_class("dim-label")
+        self.libraries_check = Gtk.CheckButton(label="Include libraries and plugins")
+        self.libraries_check.set_tooltip_text(
+            "Also show packages from language and plugin sets, like python3Packages or vimPlugins"
+        )
+        self.libraries_check.connect("toggled", lambda *_: self._on_search_changed(self.search_entry))
+        caption_row = Gtk.Box(spacing=12)
+        caption_row.append(self.results_caption)
+        caption_row.append(self.libraries_check)
         results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         results_box.set_margin_start(12)
         results_box.set_margin_end(12)
         results_box.set_margin_bottom(24)
-        results_box.append(self.results_caption)
+        results_box.append(caption_row)
         results_box.append(self.results_list)
         self.results_scroller = Gtk.ScrolledWindow(
             child=Adw.Clamp(maximum_size=900, child=results_box), hscrollbar_policy=Gtk.PolicyType.NEVER
         )
         self.explore_stack.add_named(self.results_scroller, "results")
 
-        self.explore_stack.add_named(
-            Adw.StatusPage(
-                icon_name="system-search-symbolic",
-                title="No packages found",
-                description="Try a different or shorter search.",
-            ),
-            "empty",
+        search_libraries = Gtk.Button(label="Search libraries and plugins too", halign=Gtk.Align.CENTER)
+        search_libraries.add_css_class("pill")
+        search_libraries.connect("clicked", lambda *_: self.libraries_check.set_active(True))
+        self.empty_status = Adw.StatusPage(
+            icon_name="system-search-symbolic",
+            title="No packages found",
+            description="Try a different or shorter search.",
+            child=search_libraries,
         )
+        self.search_libraries_button = search_libraries
+        self.explore_stack.add_named(self.empty_status, "empty")
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.append(entry_clamp)
@@ -310,9 +322,11 @@ class Window(Adw.ApplicationWindow):
             self.explore_stack.set_visible_child_name("front")
             return
 
+        include_libraries = self.libraries_check.get_active()
+
         def work():
             with self.catalog_lock:
-                return self.catalog.search(query, limit=200)
+                return self.catalog.search(query, limit=200, include_libraries=include_libraries)
 
         def done(results):
             if serial != self.search_serial:
@@ -327,12 +341,14 @@ class Window(Adw.ApplicationWindow):
     def _show_results(self, query: str, results: list[Package]) -> None:
         self.results_list.remove_all()
         if not results:
+            self.search_libraries_button.set_visible(not self.libraries_check.get_active())
             self.explore_stack.set_visible_child_name("empty")
             return
         for pkg in results:
             self.results_list.append(PackageRow(pkg, self.install_state(pkg.attr)))
-        more = " (showing the best 200)" if len(results) >= 200 else ""
-        self.results_caption.set_label(f"{len(results)} results for “{query}”{more}")
+        count = "The best 200 results" if len(results) >= 200 else f"{len(results)} result{'s' if len(results) != 1 else ''}"
+        hint = ". Add words to narrow it down." if len(results) >= 200 else ""
+        self.results_caption.set_label(f"{count} for “{query}”{hint}")
         self.explore_stack.set_visible_child_name("results")
         self.results_scroller.get_vadjustment().set_value(0)
 
@@ -480,7 +496,7 @@ class Window(Adw.ApplicationWindow):
             and (self.settings.install_target == "system" or bool(self.system_items))
         )
         if needs_setup:
-            self.banner.set_title("System-wide installs need a one-time change to your NixOS configuration")
+            self.banner.set_title("Finish setting up system-wide installs")
             self.banner.set_button_label("Show me how")
             self.banner.set_revealed(True)
         else:
@@ -544,12 +560,15 @@ class Window(Adw.ApplicationWindow):
         if target == "system":
             run = lambda on_line: self.system.install(pkg.attr, on_line)  # noqa: E731
             title = f"Install {name} system-wide"
+            done = f"Installed {name} system-wide"
         else:
             run = lambda on_line: self.profile.install(  # noqa: E731
                 pkg.attr, on_line, allow_unfree=pkg.unfree, allow_insecure=pkg.insecure
             )
             title = f"Install {name}"
-        self.queue.add(Operation(title=title, run=run, attr=pkg.attr))
+            done = f"Installed {name}"
+        self.queue.add(Operation(title=title, run=run, attr=pkg.attr, done_message=done,
+                                 failed_message=f"Couldn’t install {name}"))
         self.toast(f"Installing {name}…")
         self._refresh_result_states()
         if self.detail_page is not None:
@@ -563,11 +582,35 @@ class Window(Adw.ApplicationWindow):
         else:
             run = lambda on_line: self.profile.remove(item.name, on_line)  # noqa: E731
             title = f"Remove {name}"
-        self.queue.add(Operation(title=title, run=run, attr=item.attr))
+        self.queue.add(Operation(title=title, run=run, attr=item.attr, done_message=f"Removed {name}",
+                                 failed_message=f"Couldn’t remove {name}"))
         self.toast(f"Removing {name}…")
         self._refresh_result_states()
         if self.detail_page is not None:
             self.detail_page.update_state()
+
+    def confirm_remove(self, item: InstalledPackage, name: str) -> None:
+        where = "from the system. This rebuilds NixOS and asks for your password" if item.source == "system" else "for your user"
+        dialog = Adw.AlertDialog(heading=f"Remove {name}?", body=f"This uninstalls it {where}.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("remove", "Remove")
+        dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _d, r: self.request_remove(item) if r == "remove" else None)
+        dialog.present(self)
+
+    def find_app(self, pkg: Package | None):
+        """The installed desktop app for a package, matched on its main program, if any."""
+        from gi.repository import Gio
+
+        if pkg is None or not pkg.main_program or pkg.attr not in self.installed:
+            return None
+        for info in Gio.AppInfo.get_all():
+            exe = info.get_executable() or ""
+            if exe.rsplit("/", 1)[-1] == pkg.main_program and info.should_show():
+                return info
+        return None
 
     def upgrade(self, target: str) -> None:
         if target == "system":
@@ -585,9 +628,10 @@ class Window(Adw.ApplicationWindow):
 
     def _on_operation_finished(self, _queue, op: Operation) -> None:
         if op.status == "done":
-            self.toast(f"{op.title}: done")
+            self.toast(op.done_message or f"{op.title}: done")
         else:
-            toast = Adw.Toast(title=GLib.markup_escape_text(f"{op.title}: failed"), button_label="Details", timeout=10)
+            message = op.failed_message or f"{op.title}: failed"
+            toast = Adw.Toast(title=GLib.markup_escape_text(message), button_label="Show details", timeout=10)
             toast.connect("button-clicked", lambda *_: self.show_activity())
             self.toasts.add_toast(toast)
         self.reload_installed()
@@ -706,7 +750,13 @@ class InstalledRow(Adw.ActionRow):
         self.add_prefix(package_icon(pkg, item.attr or item.name, 32))
         remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove")
         remove.add_css_class("flat")
-        remove.connect("clicked", lambda *_: window.request_remove(item))
+        app = window.find_app(pkg)
+        if app is not None:
+            open_button = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+            open_button.connect("clicked", lambda *_: app.launch([], self.get_display().get_app_launch_context()))
+            self.add_suffix(open_button)
+        remove.update_property([Gtk.AccessibleProperty.LABEL], [f"Remove {self.get_title()}"])
+        remove.connect("clicked", lambda *_: window.confirm_remove(item, self.get_title()))
         self.add_suffix(remove)
         if pkg is not None:
             self.set_activatable(True)
@@ -744,7 +794,12 @@ class DetailPage(Adw.NavigationPage):
         self.where_label.add_css_class("dim-label")
         self.progress_button = Gtk.Button(label="Show progress", valign=Gtk.Align.CENTER, action_name="win.activity")
         self.progress_button.add_css_class("flat")
-        controls = Gtk.Box(spacing=12)
+        self.open_button = Gtk.Button(label="Open", valign=Gtk.Align.CENTER, visible=False)
+        self.open_button.add_css_class("pill")
+        self.open_button.add_css_class("suggested-action")
+        self.open_button.connect("clicked", self._on_open)
+        controls = Adw.WrapBox(child_spacing=12, line_spacing=8)  # wraps on narrow screens
+        controls.append(self.open_button)
         controls.append(self.action_button)
         controls.append(self.target)
         controls.append(self.progress_button)
@@ -776,8 +831,8 @@ class DetailPage(Adw.NavigationPage):
                 label.add_css_class(css)
                 content.append(label)
 
-        if pkg.long_description:
-            about = Gtk.Label(label=pkg.long_description, xalign=0, wrap=True, selectable=True)
+        if pkg.about:
+            about = Gtk.Label(label=pkg.about, xalign=0, wrap=True, selectable=True)
             content.append(about)
 
         info = Adw.PreferencesGroup(title="Details")
@@ -799,7 +854,13 @@ class DetailPage(Adw.NavigationPage):
         toolbar.set_content(
             Gtk.ScrolledWindow(child=Adw.Clamp(maximum_size=900, child=content), hscrollbar_policy=Gtk.PolicyType.NEVER)
         )
-        self.set_child(toolbar)
+        # On phone-width screens, put the icon above the name instead of beside it.
+        bin_ = Adw.BreakpointBin(child=toolbar, width_request=360, height_request=294)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 500sp"))
+        narrow.add_setter(top, "orientation", Gtk.Orientation.VERTICAL)
+        narrow.add_setter(top, "spacing", 12)
+        bin_.add_breakpoint(narrow)
+        self.set_child(bin_)
         self.update_state()
 
     def _info_row(self, group, title: str, value: str, copy: bool = False) -> None:
@@ -808,7 +869,8 @@ class DetailPage(Adw.NavigationPage):
         row = Adw.ActionRow(title=title, subtitle=value, use_markup=False, subtitle_selectable=True)
         row.add_css_class("property")
         if copy:
-            button = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Copy")
+            button = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER, tooltip_text=f"Copy {title.lower()}")
+            button.update_property([Gtk.AccessibleProperty.LABEL], [f"Copy {title.lower()}"])
             button.add_css_class("flat")
             button.connect("clicked", lambda *_: self._copy(value))
             row.add_suffix(button)
@@ -842,6 +904,7 @@ class DetailPage(Adw.NavigationPage):
         self.action_button.remove_css_class("destructive-action")
         self.action_button.set_sensitive(not working)
         self.progress_button.set_visible(working)
+        self.open_button.set_visible(not working and self.window.find_app(self.package) is not None)
         if working:
             self.action_button.set_label("Working…")
             self.target.set_visible(False)
@@ -861,11 +924,16 @@ class DetailPage(Adw.NavigationPage):
             else:
                 self.where_label.set_label("Installs it into your own Nix profile. No password needed.")
 
+    def _on_open(self, *_):
+        app = self.window.find_app(self.package)
+        if app is not None:
+            app.launch([], self.get_display().get_app_launch_context())
+
     def _on_action(self, *_):
         installed = self.window.installed.get(self.package.attr, [])
         if installed:
             # Remove from the profile first if it is in both places; the next click removes the other.
-            self.window.request_remove(sorted(installed, key=lambda i: i.source)[0])
+            self.window.confirm_remove(sorted(installed, key=lambda i: i.source)[0], self.package.display_name)
         else:
             self.window.request_install(self.package, self._selected_target())
 
@@ -881,10 +949,9 @@ class ActivityDialog(Adw.Dialog):
         self.scroller = Gtk.ScrolledWindow(child=view, vexpand=True)
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(Adw.HeaderBar())
-        if queue.operations:
-            toolbar.set_content(self.scroller)
-        else:
-            toolbar.set_content(Adw.StatusPage(icon_name="emblem-ok-symbolic", title="Nothing has run yet"))
+        toolbar.set_content(self.scroller)
+        if not queue.operations:
+            self._append("Nothing has run yet. Installs, removals and updates will show their output here.")
         self.set_child(toolbar)
 
         for op in queue.operations:
