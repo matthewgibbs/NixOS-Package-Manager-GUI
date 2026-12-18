@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nix-packages-gui"
+version = "0.1.0"
+description = "A graphical package browser and installer for NixOS, in the spirit of KDE Discover"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.11"
+dependencies = ["PyGObject", "brotli", "ijson"]
+
+[project.scripts]
+nix-packages-gui = "nix_packages_gui.app:main"
+nix-packages-gui-helper = "nix_packages_gui.helper:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

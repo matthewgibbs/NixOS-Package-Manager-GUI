@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nix Packages
+GenericName=Software Center
+Comment=Find and install software from nixpkgs
+Exec=nix-packages-gui
+Icon=io.github.matthewgibbs.NixPackages
+Terminal=false
+Categories=System;PackageManager;GTK;
+Keywords=nix;nixos;nixpkgs;package;software;install;store;app;discover;
+StartupNotify=true

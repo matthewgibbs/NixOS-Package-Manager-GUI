@@ -1,0 +1,92 @@
+"""A queue that runs install/remove/upgrade jobs one at a time in the background."""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+from gi.repository import GLib, GObject
+
+from .backends import LineCallback
+
+
+@dataclass
+class Operation:
+    title: str
+    run: Callable[[LineCallback], int]
+    """Does the work, reporting output lines; returns an exit code."""
+    on_done: Callable[["Operation"], None] | None = None
+    log: list[str] = field(default_factory=list)
+    status: str = "queued"  # queued, running, done, failed
+    started: float = 0.0
+    attr: str = ""
+
+
+class OperationQueue(GObject.Object):
+    """Runs operations sequentially. Signals are emitted on the main thread."""
+
+    __gsignals__ = {
+        "changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "line": (GObject.SignalFlags.RUN_FIRST, None, (object, str)),
+        "finished": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.operations: list[Operation] = []
+        self._lock = threading.Lock()
+        self._running = False
+
+    @property
+    def busy(self) -> bool:
+        return any(op.status in ("queued", "running") for op in self.operations)
+
+    def pending_attrs(self) -> set[str]:
+        return {op.attr for op in self.operations if op.status in ("queued", "running") and op.attr}
+
+    def add(self, op: Operation) -> None:
+        self.operations.append(op)
+        self.emit("changed")
+        self._maybe_start()
+
+    def _maybe_start(self) -> None:
+        with self._lock:
+            if self._running:
+                return
+            op = next((o for o in self.operations if o.status == "queued"), None)
+            if op is None:
+                return
+            self._running = True
+        op.status = "running"
+        op.started = time.time()
+        self.emit("changed")
+        threading.Thread(target=self._work, args=(op,), daemon=True).start()
+
+    def _work(self, op: Operation) -> None:
+        def on_line(line: str) -> None:
+            GLib.idle_add(self._add_line, op, line)
+
+        try:
+            code = op.run(on_line)
+        except Exception as err:  # report anything, never kill the queue
+            on_line(f"Error: {err}")
+            code = 1
+        GLib.idle_add(self._finish, op, code)
+
+    def _add_line(self, op: Operation, line: str) -> bool:
+        op.log.append(line)
+        self.emit("line", op, line)
+        return False
+
+    def _finish(self, op: Operation, code: int) -> bool:
+        op.status = "done" if code == 0 else "failed"
+        with self._lock:
+            self._running = False
+        if op.on_done:
+            op.on_done(op)
+        self.emit("finished", op)
+        self.emit("changed")
+        self._maybe_start()
+        return False
