@@ -110,10 +110,10 @@ helper.
 ## Development
 
 ```sh
-nix develop
+nix develop path:.   # "path:" because Nix can't yet read SHA-256 git repos
 python -m pytest              # unit tests
 PYTHONPATH=src:$PYTHONPATH python -m nix_packages_gui
-nix build                     # builds the package and runs the tests
+nix build path:.              # builds the package and runs the tests
 ```
 
 ## License

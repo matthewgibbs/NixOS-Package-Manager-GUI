@@ -380,7 +380,11 @@ class Window(Adw.ApplicationWindow):
         def done(result):
             if isinstance(result, Exception):
                 self.loading_status.set_title("Couldn’t get the package list")
-                self.loading_status.set_description(f"{result}\n\nCheck your internet connection, or pick another channel in Preferences.")
+                # StatusPage descriptions are Pango markup; errors like "<urlopen error ...>" aren't.
+                self.loading_status.set_description(
+                    GLib.markup_escape_text(str(result))
+                    + "\n\nCheck your internet connection, or pick another channel in Preferences."
+                )
                 self.catalog_retry.set_visible(True)
                 return
             with self.catalog_lock:
@@ -583,7 +587,7 @@ class Window(Adw.ApplicationWindow):
         if op.status == "done":
             self.toast(f"{op.title}: done")
         else:
-            toast = Adw.Toast(title=f"{op.title}: failed", button_label="Details", timeout=10)
+            toast = Adw.Toast(title=GLib.markup_escape_text(f"{op.title}: failed"), button_label="Details", timeout=10)
             toast.connect("button-clicked", lambda *_: self.show_activity())
             self.toasts.add_toast(toast)
         self.reload_installed()
@@ -780,7 +784,7 @@ class DetailPage(Adw.NavigationPage):
         self._info_row(info, "Attribute", pkg.attr, copy=True)
         self._info_row(info, "Version", pkg.version)
         self._info_row(info, "License", pkg.license)
-        if pkg.homepage:
+        if pkg.homepage.startswith(("https://", "http://")):
             self._link_row(info, "Homepage", pkg.homepage)
         if pkg.source_url:
             self._link_row(info, "Package source", pkg.source_url)
@@ -959,8 +963,10 @@ class PreferencesDialog(Adw.PreferencesDialog):
 
         catalog = Adw.PreferencesGroup(
             title="Package list",
-            description=f"Currently {window.catalog.info('channel') or 'not downloaded'}. "
-            f"Leave the channel empty to match your system ({detect_channel()}).",
+            description=GLib.markup_escape_text(
+                f"Currently {window.catalog.info('channel') or 'not downloaded'}. "
+                f"Leave the channel empty to match your system ({detect_channel()})."
+            ),
         )
         channel = Adw.EntryRow(title="Channel", text=window.settings.channel, show_apply_button=True)
         channel.connect("apply", self._on_channel_apply)

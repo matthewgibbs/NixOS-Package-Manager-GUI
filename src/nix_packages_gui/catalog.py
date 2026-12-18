@@ -26,6 +26,8 @@ SCHEMA_VERSION = 1
 
 NIXOS_PLATFORMS = ("x86_64-linux", "aarch64-linux", "i686-linux", "riscv64-linux", "armv7l-linux")
 
+CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
 ProgressCallback = Callable[[str, float | None], None]
 
 
@@ -275,6 +277,8 @@ class Catalog:
 
     def refresh(self, channel: str, progress: ProgressCallback | None = None) -> int:
         """Download the package list for ``channel`` and rebuild the database."""
+        if not CHANNEL_RE.match(channel):
+            raise ValueError(f"Not a valid channel name: {channel!r}")
         url = CHANNEL_URL.format(channel=channel)
         if progress:
             progress(f"Downloading package list for {channel}", 0.0)

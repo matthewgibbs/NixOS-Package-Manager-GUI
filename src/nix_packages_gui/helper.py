@@ -17,8 +17,10 @@ the caller cannot inject Nix code or shell arguments.
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .backends import MANAGED_FILE, is_valid_attr, render_module
@@ -32,10 +34,28 @@ def _run(argv: list[str]) -> int:
 
 
 def _write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
+    # mkstemp creates a new file with O_EXCL, so a planted symlink can't redirect the write.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def _read_existing(path: Path) -> str | None:
+    """Read the managed file without following symlinks. Returns None if it doesn't exist."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return f.read()
 
 
 def _uses_flake(config_dir: Path) -> bool:
@@ -47,7 +67,12 @@ def apply(attrs: list[str], managed_file: Path = MANAGED_FILE, rebuild: list[str
     if bad:
         print(f"Refusing invalid package names: {', '.join(bad)}", file=sys.stderr)
         return 2
-    previous = managed_file.read_text() if managed_file.exists() else None
+    try:
+        previous = _read_existing(managed_file)
+    except OSError as err:
+        # A symlink or other special file here was not written by us; refuse to touch it.
+        print(f"Refusing to change {managed_file}: {err}", file=sys.stderr)
+        return 2
     new_text = render_module(attrs)
     managed_file.parent.mkdir(parents=True, exist_ok=True)
     _write_atomic(managed_file, new_text)
@@ -56,7 +81,11 @@ def apply(attrs: list[str], managed_file: Path = MANAGED_FILE, rebuild: list[str
     if _uses_flake(managed_file.parent):
         # Flakes only see files that git knows about.
         if (managed_file.parent / ".git").exists():
-            _run(["git", "-C", str(managed_file.parent), "add", "--intent-to-add", managed_file.name])
+            # Disable repo-configured helpers that would run commands as root.
+            _run([
+                "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                "-C", str(managed_file.parent), "add", "--intent-to-add", "--", managed_file.name,
+            ])
 
     code = _run(rebuild or ["nixos-rebuild", "switch"])
     if code != 0:

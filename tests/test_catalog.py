@@ -105,3 +105,10 @@ def test_brotli_stream_roundtrip():
     raw = json.dumps(SAMPLE).encode()
     stream = io.BufferedReader(_BrotliStream(io.BytesIO(brotli.compress(raw))), 1024)
     assert [p.attr for p in iter_packages_json(stream)] == list(SAMPLE["packages"])
+
+
+def test_refresh_rejects_bad_channel(tmp_path):
+    import pytest
+
+    with pytest.raises(ValueError):
+        Catalog(tmp_path / "c.sqlite").refresh("../../evil")

@@ -182,6 +182,8 @@ class ProfileBackend:
         return argv, env
 
     def remove_command(self, name: str) -> list[str]:
+        if not name or name.startswith("-"):
+            raise ValueError(f"Not a valid profile element name: {name!r}")
         return self._base() + ["profile", "remove", name]
 
     def upgrade_command(self) -> list[str]:

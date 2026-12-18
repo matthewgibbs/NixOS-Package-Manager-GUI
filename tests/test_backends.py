@@ -116,3 +116,29 @@ def test_helper_rejects_bad_attrs(tmp_path):
     managed = tmp_path / "nix-packages-gui.nix"
     assert helper.apply(["ok", "bad;thing"], managed_file=managed, rebuild=["true"]) == 2
     assert not managed.exists()
+
+
+def test_remove_rejects_option_like_names():
+    with pytest.raises(ValueError):
+        ProfileBackend().remove_command("--all")
+
+
+def test_helper_refuses_symlinked_managed_file(tmp_path):
+    target = tmp_path / "secret"
+    target.write_text("do not leak")
+    managed = tmp_path / "nix-packages-gui.nix"
+    managed.symlink_to(target)
+    assert helper.apply(["vlc"], managed_file=managed, rebuild=["true"]) == 2
+    assert target.read_text() == "do not leak"
+    assert managed.is_symlink()
+
+
+def test_helper_write_ignores_planted_tmp_symlink(tmp_path):
+    managed = tmp_path / "nix-packages-gui.nix"
+    victim = tmp_path / "victim"
+    victim.write_text("original")
+    (tmp_path / "nix-packages-gui.nix.tmp").symlink_to(victim)
+    assert helper.apply(["vlc"], managed_file=managed, rebuild=["true"]) == 0
+    assert victim.read_text() == "original"
+    assert parse_module(managed.read_text()) == ["vlc"]
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".nix-packages-gui.nix.")]
