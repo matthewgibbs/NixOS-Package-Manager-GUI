@@ -86,6 +86,34 @@ leave a package where it is until your system's nixpkgs moves on.
 
 ## Install
 
+### With the install script
+
+The script clones this repository, builds the app with Nix and adds it to your
+user profile (`nix profile`). It needs Nix and nothing else: no root, and it
+works whether or not flakes are switched on in your `nix.conf`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/matthewgibbs/nixos-package-manager-gui/main/install.sh | bash
+```
+
+Or from a clone:
+
+```sh
+./install.sh                     # install or update from main
+./install.sh --branch my-branch  # install another branch
+./install.sh --uninstall         # remove it from your profile
+```
+
+The clone is kept in `~/.local/share/nix-packages-gui/source` (change it with
+`--dir`), and running the script again pulls and reinstalls. Because this
+repository uses SHA-256 git objects, which Nix can't read yet, the script builds
+from a `path:` flake. It also needs git 2.29 or newer, and borrows one from
+nixpkgs if yours is older.
+
+The module below gives a fuller setup (the polkit prompt's text, update
+notifications and Flatpak), so prefer it if your system is configured with a
+flake.
+
 ### With your flake-based NixOS configuration
 
 ```nix
