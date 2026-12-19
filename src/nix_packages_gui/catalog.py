@@ -574,3 +574,20 @@ class Catalog:
 
 def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def group_results(results: list[Package]) -> list[tuple[Package, list[Package]]]:
+    """Group results that share a name and description (like minecraft-server at ten versions),
+    keeping the best-ranked one in front and the rest behind it, in rank order."""
+    groups: dict[tuple[str, str], tuple[Package, list[Package]]] = {}
+    order: list[tuple[Package, list[Package]]] = []
+    for pkg in results:
+        key = (pkg.display_name.lower(), (pkg.summary or "").lower())
+        if pkg.is_flatpak or key not in groups:
+            entry = (pkg, [])
+            if not pkg.is_flatpak:
+                groups[key] = entry
+            order.append(entry)
+        else:
+            groups[key][1].append(pkg)
+    return order

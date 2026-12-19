@@ -28,6 +28,8 @@ class Operation:
     done_message: str = ""
     failed_message: str = ""
     kind: str = "change"
+    installs: bool = False
+    """True for an install, so the finished toast can offer to open the app."""
     """"change" installs, removes or updates ``attr``; "try" only builds it to try."""
 
 

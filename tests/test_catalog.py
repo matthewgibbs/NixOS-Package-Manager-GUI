@@ -141,3 +141,20 @@ def test_libraries_hidden_unless_asked(tmp_path):
     cat = make_catalog(tmp_path)
     assert "python3Packages.firefox-helper" not in [p.attr for p in cat.search("firefox")]
     assert "python3Packages.firefox-helper" in [p.attr for p in cat.search("firefox", include_libraries=True)]
+
+
+def test_group_results_folds_look_alikes_behind_the_best_ranked():
+    from nix_packages_gui.catalog import Package, group_results
+
+    def p(attr, pname, desc, origin="nixpkgs"):
+        return Package(attr=attr, pname=pname, version="1", description=desc, origin=origin)
+
+    server = p("minecraft-server", "minecraft-server", "Minecraft Server")
+    old1 = p("minecraftServers.vanilla-1-2", "minecraft-server", "Minecraft Server")
+    font = p("minecraftia", "minecraftia", "Cool Minecraft font")
+    old2 = p("minecraftServers.vanilla-1-3", "minecraft-server", "Minecraft Server")
+    groups = group_results([server, old1, font, old2])
+    assert [(g.attr, [o.attr for o in others]) for g, others in groups] == [
+        ("minecraft-server", ["minecraftServers.vanilla-1-2", "minecraftServers.vanilla-1-3"]),
+        ("minecraftia", []),
+    ]

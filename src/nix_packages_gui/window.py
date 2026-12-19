@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Callable
 
-from gi.repository import Adw, Gdk, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
 from . import APP_NAME, images, trying, updates
 from .backends import (
@@ -20,7 +20,7 @@ from .backends import (
     unfree_names,
 )
 from .appstream import CATEGORIES
-from .catalog import Catalog, Package, detect_channel, latest_stable_channel
+from .catalog import Catalog, Package, detect_channel, group_results, latest_stable_channel
 from .flatpak import FlatpakBackend
 from .operations import Operation, OperationQueue
 from .pages import HistoryView, ReviewsSection, stars_text
@@ -40,8 +40,26 @@ CSS = """
 .badge { padding: 2px 8px; border-radius: 99px; font-weight: bold; }
 .badge.update { background: alpha(@accent_bg_color, 0.15); color: @accent_color; }
 .badge.flathub { background: alpha(@window_fg_color, 0.08); }
+.badge.installed { background: alpha(@success_bg_color, 0.15); color: @success_color; }
+.badge.broken { background: alpha(@error_bg_color, 0.15); color: @error_color; }
 .rating-stars { color: #e5a50a; letter-spacing: 1px; }
-"""
+.notice { padding: 10px 14px; border-radius: 10px; }
+.notice.warning { background: alpha(@warning_bg_color, 0.15); }
+.notice.warning image { color: @warning_color; }
+.notice.error { background: alpha(@error_bg_color, 0.15); }
+.notice.error image { color: @error_color; }
+.install-options { margin-top: 4px; }
+""" + "".join(
+    # A tint per category, so the tiles can be told apart at a glance instead of read one by one.
+    f".category-tile.cat-{key} {{ background: alpha({color}, 0.12); }}\n"
+    f".category-tile.cat-{key}:hover {{ background: alpha({color}, 0.20); }}\n"
+    f".category-tile.cat-{key} image {{ color: {color}; }}\n"
+    for key, color in (
+        ("internet", "#3584e4"), ("productivity", "#e66100"), ("multimedia", "#9141ac"),
+        ("graphics", "#e01b24"), ("games", "#26a269"), ("development", "#2190a4"),
+        ("education", "#c88800"), ("system", "#77767b"), ("utilities", "#986a44"),
+    )
+)
 
 TARGET_LABELS = {"profile": "Just for me", "home": "Home Manager", "system": "System-wide", "flatpak": "Flatpak"}
 SOURCE_LABELS = {
@@ -151,8 +169,12 @@ class Window(Adw.ApplicationWindow):
         self.updates: dict[tuple[str, str], str] = {}  # (source, attr) -> newer version
         self.items: dict[str, list[InstalledPackage]] = {s: [] for s in SOURCE_LABELS}
         self.search_serial = 0
+        self.result_rows: list[PackageRow] = []
         self.detail_page: DetailPage | None = None
         self.category_page: CategoryPage | None = None
+        # Installs that just finished, waiting for the installed list to reload so the
+        # "Installed" toast can offer to open the app.
+        self.just_installed: dict[str, Operation] = {}
 
         self._load_css()
         self._build_ui()
@@ -302,6 +324,7 @@ class Window(Adw.ApplicationWindow):
             content = Adw.ButtonContent(label=label, icon_name=icon, halign=Gtk.Align.START, can_shrink=True)
             button = Gtk.Button(child=content)
             button.add_css_class("category-tile")
+            button.add_css_class(f"cat-{key}")
             button.connect("clicked", lambda _b, k=key, l=label: self.show_category(k, l))
             self.categories_box.append(button)
 
@@ -313,8 +336,12 @@ class Window(Adw.ApplicationWindow):
         front.append(self.categories_box)
         heading.set_margin_top(12)
         front.append(heading)
-        front.append(self.front_caption)
         front.append(self.featured_box)
+        # Where the list comes from is reference information, so it sits at the end rather than
+        # between the heading and the apps it describes.
+        self.front_caption.add_css_class("caption")
+        self.front_caption.set_margin_top(12)
+        front.append(self.front_caption)
         self.explore_stack.add_named(
             Gtk.ScrolledWindow(child=Adw.Clamp(maximum_size=1000, child=front), hscrollbar_policy=Gtk.PolicyType.NEVER),
             "front",
@@ -371,9 +398,9 @@ class Window(Adw.ApplicationWindow):
         channel = self.catalog.info("channel") or "nixpkgs"
         updated = self.catalog.info("updated")
         when = time.strftime("%d %B %Y", time.localtime(int(updated))) if updated else "unknown"
-        self.front_caption.set_label(
-            f"{self.catalog.count():,} packages from {channel}, updated {when}. Type to search them all."
-        )
+        count = self.catalog.count()
+        self.search_entry.set_placeholder_text(f"Search {count:,} packages")
+        self.front_caption.set_label(f"{count:,} packages from {channel}, updated {when}.")
         self._fill_featured()
         if self.search_entry.get_text().strip():
             self._on_search_changed(self.search_entry)
@@ -443,28 +470,49 @@ class Window(Adw.ApplicationWindow):
             self.search_libraries_button.set_visible(not self.libraries_check.get_active())
             self.explore_stack.set_visible_child_name("empty")
             return
-        for pkg in results:
-            self.results_list.append(PackageRow(pkg, self.install_state(pkg.attr)))
+        self.result_rows = []
+        for first, others in group_results(results):
+            row = PackageRow(first, self.install_state(first.attr))
+            self.result_rows.append(row)
+            self.results_list.append(row)
+            if others:
+                self.results_list.append(self._versions_row(first, others))
         count = "The best 200 results" if len(results) >= 200 else f"{len(results)} result{'s' if len(results) != 1 else ''}"
         hint = ". Add words to narrow it down." if len(results) >= 200 else ""
         self.results_caption.set_label(f"{count} for “{query}”{hint}")
         self.explore_stack.set_visible_child_name("results")
         self.results_scroller.get_vadjustment().set_value(0)
 
+    def _versions_row(self, first: Package, others: list[Package]) -> Adw.ExpanderRow:
+        """Near-identical results (the same program packaged at several versions) folded into one row,
+        so a long run of look-alikes doesn't bury the other results."""
+        versions = ", ".join(p.version or p.attr for p in others[:4]) + ("…" if len(others) > 4 else "")
+        expander = Adw.ExpanderRow(
+            title=f"{len(others)} more version{'s' if len(others) != 1 else ''} of {first.display_name}",
+            subtitle=versions, use_markup=False,
+        )
+        for pkg in others:
+            row = PackageRow(pkg, self.install_state(pkg.attr))
+            row.connect("activated", lambda r: self.show_details(r.package))
+            self.result_rows.append(row)
+            expander.add_row(row)
+        return expander
+
     def _on_result_activated(self, _list, row) -> None:
-        self.show_details(row.package)
+        if isinstance(row, PackageRow):
+            self.show_details(row.package)
 
     def _refresh_result_states(self) -> None:
-        lists = [self.results_list]
+        rows = list(self.result_rows)
         if self.category_page is not None:
-            lists.append(self.category_page.list)
-        for listbox in lists:
-            row = listbox.get_first_child()
-            while row is not None:
-                if isinstance(row, PackageRow):
-                    op = self.queue.progress_for(row.package.attr)
-                    row.set_state(self.install_state(row.package.attr), op.progress if op else None)
-                row = row.get_next_sibling()
+            child = self.category_page.list.get_first_child()
+            while child is not None:
+                rows.append(child)
+                child = child.get_next_sibling()
+        for row in rows:
+            if isinstance(row, PackageRow):
+                op = self.queue.progress_for(row.package.attr)
+                row.set_state(self.install_state(row.package.attr), op.progress if op else None)
 
     # -- catalog ----------------------------------------------------------------
 
@@ -585,6 +633,9 @@ class Window(Adw.ApplicationWindow):
         def done(result):
             if isinstance(result, Exception):
                 self.toast(f"Couldn’t read installed packages: {result}")
+                for op in self.just_installed.values():
+                    self.toast(op.done_message)
+                self.just_installed.clear()
                 return
             self._apply_installed(result)
 
@@ -603,6 +654,7 @@ class Window(Adw.ApplicationWindow):
         self._fill_installed()
         self._refresh_result_states()
         self._update_banner()
+        self._toast_installs()
         if self.detail_page is not None:
             self.detail_page.update_state()
 
@@ -618,8 +670,11 @@ class Window(Adw.ApplicationWindow):
                 row.add_css_class("dim-label")
                 group.add(row)
                 rows.append(row)
-            for item in sorted(items, key=lambda i: (self.known[i.attr].display_name if i.attr in self.known
-                                                     else i.attr or i.name).lower()):
+            def order(i: InstalledPackage):
+                name = (self.known[i.attr].display_name if i.attr in self.known else i.attr or i.name).lower()
+                return ((i.source, i.attr) not in self.updates, name)  # updates first, then by name
+
+            for item in sorted(items, key=order):
                 pkg = self.known.get(item.attr)
                 row = InstalledRow(item, pkg, self, self.updates.get((item.source, item.attr), ""))
                 group.add(row)
@@ -800,7 +855,7 @@ class Window(Adw.ApplicationWindow):
                 on_progress=on_progress, flake=flake,
             )
             where = ""
-        self.queue.add(Operation(title=f"Install {name}{where}", run=run, attr=pkg.attr,
+        self.queue.add(Operation(title=f"Install {name}{where}", run=run, attr=pkg.attr, installs=True,
                                  done_message=f"Installed {name}{where}",
                                  failed_message=f"Couldn’t install {name}"))
         self.toast(f"Installing {name}…")
@@ -944,7 +999,9 @@ class Window(Adw.ApplicationWindow):
             self.detail_page.show_progress(op)
 
     def _on_operation_finished(self, _queue, op: Operation) -> None:
-        if op.status == "done":
+        if op.status == "done" and op.installs and op.kind == "change":
+            self.just_installed[op.attr] = op  # toasted with an Open button once the list reloads
+        elif op.status == "done":
             self.toast(op.done_message or f"{op.title}: done")
         else:
             message = op.failed_message or f"{op.title}: failed"
@@ -957,6 +1014,18 @@ class Window(Adw.ApplicationWindow):
             self.history_view.refresh()
         if self.detail_page is not None:
             self.detail_page.update_state()
+
+    def _toast_installs(self) -> None:
+        """End an install on its payoff: a toast that opens the new app straight away."""
+        for attr, op in list(self.just_installed.items()):
+            del self.just_installed[attr]
+            app = self.find_app(self.known.get(attr))
+            if app is None:
+                self.toast(op.done_message)
+                continue
+            toast = Adw.Toast(title=GLib.markup_escape_text(op.done_message), button_label="Open", timeout=8)
+            toast.connect("button-clicked", lambda *_, a=app: a.launch([], self.get_display().get_app_launch_context()))
+            self.toasts.add_toast(toast)
 
     # -- dialogs ----------------------------------------------------------------
 
@@ -1046,11 +1115,12 @@ class PackageRow(Adw.ActionRow):
         self.set_state(state)
 
     def set_state(self, state: str, progress: float | None = None) -> None:
-        for css in ("success", "accent", "badge", "update", "flathub"):
+        for css in ("accent", "badge", "update", "flathub", "installed", "broken"):
             self.badge.remove_css_class(css)
         if state == "installed":
             self.badge.set_label("Installed")
-            self.badge.add_css_class("success")
+            self.badge.add_css_class("badge")
+            self.badge.add_css_class("installed")
         elif state == "update":
             self.badge.set_label("Update available")
             self.badge.add_css_class("badge")
@@ -1060,6 +1130,8 @@ class PackageRow(Adw.ActionRow):
             self.badge.add_css_class("accent")
         elif self.package.broken:
             self.badge.set_label("Broken")
+            self.badge.add_css_class("badge")
+            self.badge.add_css_class("broken")
         elif self.package.is_flatpak:
             self.badge.set_label("Flatpak")
             self.badge.add_css_class("badge")
@@ -1089,11 +1161,13 @@ class InstalledRow(Adw.ActionRow):
         if update:
             if item.source in ("profile", "flatpak"):
                 update_button = Gtk.Button(label="Update", valign=Gtk.Align.CENTER)
-                update_button.add_css_class("suggested-action")
                 update_button.connect("clicked", lambda *_: window.request_update(item))
                 self.add_suffix(update_button)
-        remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove")
+        # A circular button, set apart from the row's chevron, so it is an easy target and hard to hit by accident.
+        remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove",
+                            margin_start=6, margin_end=6)
         remove.add_css_class("flat")
+        remove.add_css_class("circular")
         app = window.find_app(pkg)
         if app is not None:
             open_button = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
@@ -1195,14 +1269,14 @@ class DetailPage(Adw.NavigationPage):
         self.version_label = Gtk.Label(label=self._version_text(), xalign=0, wrap=True)
         self.version_label.add_css_class("dim-label")
 
-        # Install controls: a button and, on NixOS, a choice of where to install.
+        # Install controls: one main button, with where and which version to install from
+        # tucked behind "Options". Most people take the defaults, so the choice stays out of
+        # the way until asked for, and the line under the buttons says what the defaults do.
         self.action_button = Gtk.Button(valign=Gtk.Align.CENTER)
         self.action_button.add_css_class("pill")
         self.action_button.connect("clicked", self._on_action)
         self.targets = window.available_targets(pkg)
-        self.target = Gtk.DropDown.new_from_strings([TARGET_LABELS[t] for t in self.targets])
-        self.target.set_valign(Gtk.Align.CENTER)
-        self.target.set_tooltip_text("Where to install it")
+        self.target = Adw.ComboRow(title="Install for", model=Gtk.StringList.new([TARGET_LABELS[t] for t in self.targets]))
         self.target.set_selected(self.targets.index(window.default_target(pkg)))
         self.target.connect("notify::selected", self._on_target_changed)
         # Which nixpkgs to install from, for "just for me" installs.
@@ -1213,10 +1287,24 @@ class DetailPage(Adw.NavigationPage):
             ("Unstable", "github:NixOS/nixpkgs/nixos-unstable"),
         ]
         self.source_versions: dict[str, str] = {}
-        self.source = Gtk.DropDown.new_from_strings([label for label, _f in self.sources])
-        self.source.set_valign(Gtk.Align.CENTER)
-        self.source.set_tooltip_text("Which nixpkgs release to install from")
+        self.source = Adw.ComboRow(title="Version", subtitle="Which nixpkgs release to install from",
+                                   model=Gtk.StringList.new([label for label, _f in self.sources]))
         self.source.connect("notify::selected", self._on_source_changed)
+        options_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        options_list.add_css_class("boxed-list")
+        options_list.append(self.target)
+        options_list.append(self.source)
+        options_list.add_css_class("install-options")
+        self.options_revealer = Gtk.Revealer(child=options_list, reveal_child=False)
+        self.options_button = Gtk.ToggleButton(
+            child=Adw.ButtonContent(label="Options", icon_name="pan-down-symbolic"),
+            valign=Gtk.Align.CENTER, tooltip_text="Choose where to install it and which version",
+        )
+        self.options_button.add_css_class("flat")
+        self.options_button.bind_property("active", self.options_revealer, "reveal-child",
+                                          GObject.BindingFlags.SYNC_CREATE)
+        self.options_button.connect(
+            "toggled", lambda b: b.get_child().set_icon_name("pan-up-symbolic" if b.get_active() else "pan-down-symbolic"))
         self.try_button = Gtk.Button(label="Try It", valign=Gtk.Align.CENTER)
         self.try_button.add_css_class("pill")
         self.try_button.set_tooltip_text("Run it once without installing anything")
@@ -1238,8 +1326,7 @@ class DetailPage(Adw.NavigationPage):
         controls.append(self.open_button)
         controls.append(self.action_button)
         controls.append(self.try_button)
-        controls.append(self.target)
-        controls.append(self.source)
+        controls.append(self.options_button)
         controls.append(self.progress_button)
 
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
@@ -1256,9 +1343,26 @@ class DetailPage(Adw.NavigationPage):
             text.append(stars)
         text.append(self.version_label)
         text.append(controls)
+        text.append(self.options_revealer)
         self.progress_bar = Gtk.ProgressBar(visible=False, show_text=True, margin_top=4)
         text.append(self.progress_bar)
         text.append(self.where_label)
+        # Warnings sit right by the Install button, where the decision is made, and look
+        # different from everything else on the page so they aren't skimmed past.
+        for flag, message, css, icon_name in (
+            (pkg.broken, "Marked as broken in nixpkgs, so it will probably fail to build.", "error", "dialog-error-symbolic"),
+            (pkg.insecure, "Has known security vulnerabilities.", "error", "dialog-error-symbolic"),
+            (pkg.unfree, f"Unfree license: {pkg.license or 'proprietary'}.", "warning", "dialog-warning-symbolic"),
+            (not pkg.supports(current_system()), f"Not listed as supporting {current_system()}.",
+             "warning", "dialog-warning-symbolic"),
+        ):
+            if flag:
+                notice = Gtk.Box(spacing=10, margin_top=6)
+                notice.add_css_class("notice")
+                notice.add_css_class(css)
+                notice.append(Gtk.Image(icon_name=icon_name, valign=Gtk.Align.START))
+                notice.append(Gtk.Label(label=message, xalign=0, wrap=True, hexpand=True))
+                text.append(notice)
 
         top = Gtk.Box(spacing=24)
         top.append(icon)
@@ -1268,17 +1372,6 @@ class DetailPage(Adw.NavigationPage):
         for side in ("top", "bottom", "start", "end"):
             getattr(content, f"set_margin_{side}")(24)
         content.append(top)
-
-        for flag, message, css in (
-            (pkg.broken, "This package is marked as broken in nixpkgs and will probably fail to build.", "error"),
-            (pkg.insecure, "This package has known security vulnerabilities.", "error"),
-            (pkg.unfree, f"This package has an unfree license ({pkg.license or 'proprietary'}).", "warning"),
-            (not pkg.supports(current_system()), f"This package isn’t listed as supporting {current_system()}.", "warning"),
-        ):
-            if flag:
-                label = Gtk.Label(label=message, xalign=0, wrap=True)
-                label.add_css_class(css)
-                content.append(label)
 
         if pkg.screenshots:
             content.append(Screenshots(pkg.screenshots))
@@ -1381,6 +1474,7 @@ class DetailPage(Adw.NavigationPage):
         self.update_state()
 
     def _on_source_changed(self, *_):
+        self.update_state()
         label, flake = self.sources[self.source.get_selected()]
         if flake is None:
             self.version_label.set_label(self._version_text())
@@ -1426,15 +1520,19 @@ class DetailPage(Adw.NavigationPage):
         if op is not None:
             self.show_progress(op)
         can_choose = not working and not installed
-        self.target.set_visible(can_choose and len(self.targets) > 1)
-        self.source.set_visible(can_choose and target == "profile")
+        self.target.set_visible(len(self.targets) > 1)
+        self.source.set_visible(target == "profile")
+        has_options = can_choose and (len(self.targets) > 1 or target == "profile")
+        self.options_button.set_visible(has_options)
+        if not has_options:
+            self.options_button.set_active(False)
         self.try_button.set_visible(can_choose and not self.package.is_flatpak and not busy)
         if working:
             self.action_button.set_label("Working…")
             self.where_label.set_label("This can take a while for large packages.")
         elif installed:
+            # Not red: when installed, Open or Update is the thing to do, and removing asks first anyway.
             self.action_button.set_label("Remove")
-            self.action_button.add_css_class("destructive-action")
             places = sorted({SOURCE_LABELS[i.source].replace("Installed ", "").replace("Flatpak apps", "as a Flatpak")
                              for i in installed})
             self.where_label.set_label("Installed " + " and ".join(places) + ".")
@@ -1449,12 +1547,15 @@ class DetailPage(Adw.NavigationPage):
                     if window.flatpak_available else "Needs Flatpak, which isn’t set up yet. Install shows how."
                 )
             elif target == "system":
-                self.where_label.set_label("Adds it to your NixOS configuration and rebuilds. Needs your password.")
+                self.where_label.set_label("Installs system-wide: adds it to your NixOS configuration and rebuilds. "
+                                           "Needs your password.")
             elif target == "home":
-                self.where_label.set_label("Adds it to your Home Manager configuration and runs home-manager switch.")
+                self.where_label.set_label("Installs with Home Manager: adds it to your configuration and runs "
+                                           "home-manager switch.")
             else:
-                self.where_label.set_label("Installs it into your own Nix profile. No password needed. "
-                                           "Try It runs it once without installing.")
+                label, flake = self.sources[self.source.get_selected()]
+                version = "" if flake is None else f", from {label.split(' (')[0].lower()}"
+                self.where_label.set_label(f"Installs just for you{version}. No password needed.")
 
     def show_progress(self, op: Operation) -> None:
         self.progress_bar.set_visible(True)
@@ -1568,10 +1669,6 @@ class PreferencesDialog(Adw.PreferencesDialog):
         target.connect("notify::selected", lambda row, _p: window.set_install_target(self.targets[row.get_selected()]))
         installing.add(target)
 
-        flake = Adw.EntryRow(title="Flake for “just for me” installs", text=window.settings.flake, show_apply_button=True)
-        flake.connect("apply", self._on_flake_apply)
-        installing.add(flake)
-
         flathub = Adw.SwitchRow(
             title="Show apps from Flathub",
             subtitle="Offer Flathub apps that nixpkgs doesn’t have. They install as Flatpaks.",
@@ -1648,6 +1745,13 @@ class PreferencesDialog(Adw.PreferencesDialog):
         refresh.connect("activated", lambda *_: (self.close(), window.refresh_catalog()))
         catalog.add(refresh)
         page.add(catalog)
+
+        # Settings few people need go last, so the common ones are quick to find.
+        advanced = Adw.PreferencesGroup(title="Advanced")
+        flake = Adw.EntryRow(title="Flake for “just for me” installs", text=window.settings.flake, show_apply_button=True)
+        flake.connect("apply", self._on_flake_apply)
+        advanced.add(flake)
+        page.add(advanced)
 
         self.add(page)
 
