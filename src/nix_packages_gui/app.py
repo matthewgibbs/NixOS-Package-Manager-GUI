@@ -44,4 +44,8 @@ class Application(Adw.Application):
 
 
 def main() -> int:
+    if "--check-updates" in sys.argv[1:]:
+        from .updates import check
+
+        return check()
     return Application().run(sys.argv)

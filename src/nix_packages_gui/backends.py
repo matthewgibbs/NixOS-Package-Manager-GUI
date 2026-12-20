@@ -14,7 +14,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -50,11 +50,17 @@ class InstalledPackage:
     """nixpkgs attribute path, when known."""
     store_paths: list[str]
     source: str
-    """"profile" or "system"."""
+    """"profile", "system", "home" or "flatpak"."""
+    known_version: str = ""
+    """The version, when the backend reports it directly (Flatpak)."""
+    origin: str = ""
+    """Where a profile package came from, such as github:NixOS/nixpkgs/nixos-unstable."""
 
     @property
     def version(self) -> str:
         """Best guess at the version, from the store path name."""
+        if self.known_version:
+            return self.known_version
         for path in self.store_paths:
             base = os.path.basename(path)
             # /nix/store/<hash>-firefox-130.0 -> 130.0
@@ -97,16 +103,24 @@ def system_store_path(program: str, sw_bin: str = "/run/current-system/sw/bin") 
     return "/".join(path.split("/")[:4])
 
 
+STORE_PATH_RE = re.compile(r"^/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+$")
+PERCENT_RE = re.compile(r"(\d{1,3})\s?%")
+
+
 def run_command(
     argv: Sequence[str],
     on_line: LineCallback | None = None,
     env: dict[str, str] | None = None,
     on_progress: ProgressCallback | None = None,
+    percent_progress: bool = False,
 ) -> int:
     """Run a command, passing each line of combined output to ``on_line``.
 
     Lines in Nix's internal-json log format are decoded: readable text goes to
-    ``on_line`` and the overall progress to ``on_progress``.
+    ``on_line`` and the overall progress to ``on_progress``. With
+    ``percent_progress``, a percentage printed by other tools (Flatpak) is
+    reported as progress too. Carriage returns count as line ends, so
+    progress bars that redraw one line arrive as separate updates.
     """
     from .progress import NixProgress
 
@@ -134,7 +148,17 @@ def run_command(
         return 127
     assert proc.stdout is not None
     for line in proc.stdout:
-        text = tracker.feed(line.rstrip("\n"))
+        line = line.rstrip("\n")
+        if percent_progress:
+            match = PERCENT_RE.search(line)
+            if match and on_progress:
+                state = (int(match.group(1)), "")
+                if state != last:
+                    last = state
+                    on_progress(min(int(match.group(1)), 100) / 100, "")
+            if not line.strip() or match:
+                continue  # don't flood the log with redrawn progress bars
+        text = tracker.feed(line)
         if text is not None and on_line:
             on_line(text)
         if on_progress and line.startswith("@nix "):
@@ -199,6 +223,7 @@ class ProfileBackend:
                     attr=attr,
                     store_paths=list(element.get("storePaths") or []),
                     source="profile",
+                    origin=str(element.get("originalUrl") or ""),
                 )
             )
         return result
@@ -218,10 +243,8 @@ class ProfileBackend:
         except (ValueError, AttributeError):
             return []
 
-    def install_command(self, attr: str, allow_unfree: bool = False, allow_insecure: bool = False) -> tuple[list[str], dict[str, str]]:
-        if not is_valid_attr(attr):
-            raise ValueError(f"Not a valid package attribute: {attr!r}")
-        argv = self._base() + ["profile", self.add_verb(), f"{self.flake}#{attr}"]
+    @staticmethod
+    def _allow(argv: list[str], allow_unfree: bool, allow_insecure: bool) -> dict[str, str]:
         env: dict[str, str] = {}
         if allow_unfree or allow_insecure:
             argv.append("--impure")
@@ -229,7 +252,62 @@ class ProfileBackend:
                 env["NIXPKGS_ALLOW_UNFREE"] = "1"
             if allow_insecure:
                 env["NIXPKGS_ALLOW_INSECURE"] = "1"
-        return argv, env
+        return env
+
+    def _installable(self, attr: str, flake: str | None) -> str:
+        if not is_valid_attr(attr):
+            raise ValueError(f"Not a valid package attribute: {attr!r}")
+        flake = flake or self.flake
+        if flake.startswith("-") or any(c.isspace() for c in flake) or "#" in flake:
+            raise ValueError(f"Not a valid flake reference: {flake!r}")
+        return f"{flake}#{attr}"
+
+    def install_command(self, attr: str, allow_unfree: bool = False, allow_insecure: bool = False,
+                        flake: str | None = None) -> tuple[list[str], dict[str, str]]:
+        argv = self._base() + ["profile", self.add_verb(), self._installable(attr, flake)]
+        return argv, self._allow(argv, allow_unfree, allow_insecure)
+
+    def build_command(self, attr: str, allow_unfree: bool = False, allow_insecure: bool = False,
+                      flake: str | None = None) -> tuple[list[str], dict[str, str]]:
+        """Build a package without installing it, printing its store paths (for "Try it")."""
+        argv = self._base() + ["build", "--no-link", "--print-out-paths", self._installable(attr, flake)]
+        return argv, self._allow(argv, allow_unfree, allow_insecure)
+
+    def try_build(self, attr: str, on_line: LineCallback | None = None, allow_unfree: bool = False,
+                  allow_insecure: bool = False, on_progress: ProgressCallback | None = None,
+                  flake: str | None = None) -> tuple[int, list[str]]:
+        """Build ``attr`` and return the exit code and its output paths."""
+        argv, env = self.build_command(attr, allow_unfree, allow_insecure, flake)
+        paths: list[str] = []
+
+        def line(text: str) -> None:
+            if STORE_PATH_RE.match(text.strip()):
+                paths.append(text.strip())
+            if on_line:
+                on_line(text)
+
+        code = run_command(argv, line, env, on_progress)
+        return code, paths
+
+    def version_in(self, attr: str, flake: str, allow_unfree: bool = True) -> str:
+        """The version of ``attr`` in another flake (such as nixos-unstable). Slow: fetches it."""
+        argv = [self.nix, "--extra-experimental-features", "nix-command flakes", "eval", "--raw",
+                self._installable(attr, flake) + ".version"]
+        env = dict(os.environ)
+        env.update(self._allow(argv, allow_unfree, True))
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=600, env=env)
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RuntimeError(str(err)) from err
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "nix eval failed")
+        return proc.stdout.strip()
+
+    def rollback_command(self, version: int) -> list[str]:
+        return self._base() + ["profile", "rollback", "--to", str(int(version))]
+
+    def rollback(self, version: int, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        return run_command(self.rollback_command(version), on_line, None, on_progress)
 
     def remove_command(self, name: str) -> list[str]:
         if not name or name.startswith("-"):
@@ -242,8 +320,9 @@ class ProfileBackend:
         return self._base() + ["profile", "upgrade", name if name else "--all"]
 
     def install(self, attr: str, on_line: LineCallback | None = None, allow_unfree: bool = False,
-                allow_insecure: bool = False, on_progress: ProgressCallback | None = None) -> int:
-        argv, env = self.install_command(attr, allow_unfree, allow_insecure)
+                allow_insecure: bool = False, on_progress: ProgressCallback | None = None,
+                flake: str | None = None) -> int:
+        argv, env = self.install_command(attr, allow_unfree, allow_insecure, flake)
         return run_command(argv, on_line, env, on_progress)
 
     def remove(self, name: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
@@ -256,41 +335,103 @@ class ProfileBackend:
         return run_command(self.upgrade_command(), on_line, None, on_progress)
 
 
-# -- system configuration ---------------------------------------------------
+# -- managed configuration files (NixOS and Home Manager) -------------------
+
+UNFREE_BEGIN = "# BEGIN UNFREE"
+UNFREE_END = "# END UNFREE"
+# Package names as lib.getName returns them: steam, google-chrome, nvidia-x11.
+UNFREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
+FLAKE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-def render_module(attrs: Sequence[str]) -> str:
-    """Render the NixOS module that holds the packages chosen in the app."""
+@dataclass
+class ManagedConfig:
+    """What the app's own module holds: packages, and which unfree packages are allowed."""
+
+    packages: list[str] = field(default_factory=list)
+    unfree: list[str] = field(default_factory=list)
+    """Names allowed through nixpkgs.config.allowUnfreePredicate."""
+    allow_all_unfree: bool = False
+
+    def allows_unfree(self, name: str) -> bool:
+        return self.allow_all_unfree or name in self.unfree
+
+
+def unfree_names(pname: str) -> list[str]:
+    """Names to allow for one unfree app. Wrapped apps (Steam) build an unfree "-unwrapped" package too."""
+    if not UNFREE_NAME_RE.match(pname or ""):
+        return []
+    return [pname, f"{pname}-unwrapped"]
+
+
+def render_module(attrs: Sequence[str], unfree: Sequence[str] = (), allow_all_unfree: bool = False,
+                  option: str = "environment.systemPackages") -> str:
+    """Render the module that holds the packages chosen in the app.
+
+    ``option`` is ``environment.systemPackages`` for NixOS or ``home.packages``
+    for Home Manager. Unfree packages the user agreed to are allowed by name.
+    """
     for attr in attrs:
         if not is_valid_attr(attr):
             raise ValueError(f"Not a valid package attribute: {attr!r}")
+    for name in unfree:
+        if not UNFREE_NAME_RE.match(name):
+            raise ValueError(f"Not a valid package name: {name!r}")
+    if option not in ("environment.systemPackages", "home.packages"):
+        raise ValueError(f"Unknown option {option!r}")
     unique = sorted(set(attrs), key=str.lower)
+    where = "configuration.nix" if option.startswith("environment") else "home.nix"
     lines = [
         MANAGED_HEADER,
-        "# Import this file from your configuration.nix (or flake) to install these packages.",
-        "{ pkgs, ... }:",
+        f"# Import this file from your {where} (or flake) to install these packages.",
+        "{ pkgs, lib, ... }:",
         "{",
-        "  environment.systemPackages = with pkgs; [",
+        f"  {option} = with pkgs; [",
         f"    {BEGIN_MARKER}",
     ]
     lines += [f"    {attr}" for attr in unique]
-    lines += [f"    {END_MARKER}", "  ];", "}", ""]
+    lines += [f"    {END_MARKER}", "  ];"]
+    if allow_all_unfree or unfree:
+        lines.append(f"  {UNFREE_BEGIN}")
+        if allow_all_unfree:
+            lines.append("  nixpkgs.config.allowUnfree = true;")
+        else:
+            lines.append("  nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [")
+            lines += [f'    "{name}"' for name in sorted(set(unfree))]
+            lines.append("  ];")
+        lines.append(f"  {UNFREE_END}")
+    lines += ["}", ""]
     return "\n".join(lines)
 
 
-def parse_module(text: str) -> list[str]:
-    """Read the package list back out of a file written by :func:`render_module`."""
-    inside = False
-    attrs = []
+def render_config(config: ManagedConfig, option: str = "environment.systemPackages") -> str:
+    return render_module(config.packages, config.unfree, config.allow_all_unfree, option)
+
+
+def parse_config(text: str) -> ManagedConfig:
+    """Read a file written by :func:`render_module` back."""
+    config = ManagedConfig()
+    section = ""
     for raw in text.splitlines():
         line = raw.strip()
-        if line == BEGIN_MARKER:
-            inside = True
-        elif line == END_MARKER:
-            inside = False
-        elif inside and line and not line.startswith("#") and is_valid_attr(line):
-            attrs.append(line)
-    return attrs
+        if line in (BEGIN_MARKER, UNFREE_BEGIN):
+            section = line
+        elif line in (END_MARKER, UNFREE_END):
+            section = ""
+        elif section == BEGIN_MARKER and line and not line.startswith("#") and is_valid_attr(line):
+            config.packages.append(line)
+        elif section == UNFREE_BEGIN:
+            if line.startswith("nixpkgs.config.allowUnfree ") and "true" in line:
+                config.allow_all_unfree = True
+            match = re.fullmatch(r'"([^"]+)"', line)
+            if match and UNFREE_NAME_RE.match(match.group(1)):
+                config.unfree.append(match.group(1))
+    return config
+
+
+def parse_module(text: str) -> list[str]:
+    """The package list in a file written by :func:`render_module`."""
+    return parse_config(text).packages
 
 
 def find_helper() -> str | None:
@@ -302,62 +443,253 @@ def find_helper() -> str | None:
     return os.path.realpath(path) if path else None
 
 
+def _is_imported(config_dir: Path, managed_file: Path) -> bool:
+    """Whether some .nix file in the config directory refers to the managed file."""
+    needle = managed_file.name
+    try:
+        candidates = list(config_dir.rglob("*.nix"))
+    except OSError:
+        return False
+    for path in candidates:
+        if path == managed_file or ".git" in path.parts:
+            continue
+        try:
+            if needle in path.read_text(errors="replace"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 class SystemBackend:
-    """Install system-wide by editing a managed NixOS module and rebuilding."""
+    """Install system-wide by editing a managed NixOS module and rebuilding.
+
+    Works with a classic ``/etc/nixos/configuration.nix`` and with a flake: if
+    the configuration folder has a ``flake.nix``, the rebuild uses
+    ``--flake DIR#HOST``. The folder can live anywhere (often a git checkout in
+    the user's home), set in Preferences.
+    """
 
     source = "system"
+    option = "environment.systemPackages"
 
-    def __init__(self, managed_file: Path = MANAGED_FILE, config_dir: Path | None = None):
+    def __init__(self, managed_file: Path = MANAGED_FILE, config_dir: Path | None = None, flake_host: str = ""):
+        if config_dir is not None:
+            managed_file = Path(config_dir) / MANAGED_FILE.name
         self.managed_file = Path(managed_file)
         self.config_dir = Path(config_dir) if config_dir else self.managed_file.parent
+        self.flake_host = flake_host
+
+    def configure(self, config_dir: str, flake_host: str) -> None:
+        self.config_dir = Path(config_dir or MANAGED_FILE.parent)
+        self.managed_file = self.config_dir / MANAGED_FILE.name
+        self.flake_host = flake_host
+
+    @property
+    def uses_flake(self) -> bool:
+        return (self.config_dir / "flake.nix").exists()
 
     @staticmethod
     def available() -> bool:
         return Path("/etc/NIXOS").exists() or shutil.which("nixos-rebuild") is not None
 
-    def read_packages(self) -> list[str]:
+    def read_config(self) -> ManagedConfig:
         try:
-            return parse_module(self.managed_file.read_text())
+            return parse_config(self.managed_file.read_text())
         except OSError:
-            return []
+            return ManagedConfig()
+
+    def read_packages(self) -> list[str]:
+        return self.read_config().packages
 
     def list_installed(self) -> list[InstalledPackage]:
-        return [InstalledPackage(name=a, attr=a, store_paths=[], source="system") for a in self.read_packages()]
+        return [InstalledPackage(name=a, attr=a, store_paths=[], source=self.source) for a in self.read_packages()]
 
     def is_imported(self) -> bool:
-        """Whether some .nix file in the config directory refers to the managed file."""
-        needle = self.managed_file.name
-        try:
-            candidates = list(self.config_dir.rglob("*.nix"))
-        except OSError:
-            return False
-        for path in candidates:
-            if path == self.managed_file or ".git" in path.parts:
-                continue
-            try:
-                if needle in path.read_text(errors="replace"):
-                    return True
-            except OSError:
-                continue
-        return False
+        return _is_imported(self.config_dir, self.managed_file)
 
-    def apply_command(self, attrs: Sequence[str]) -> list[str]:
+    def _location_args(self) -> list[str]:
+        args = []
+        if self.config_dir != MANAGED_FILE.parent:
+            args += ["--config-dir", str(self.config_dir)]
+        if self.flake_host:
+            if not FLAKE_HOST_RE.match(self.flake_host):
+                raise ValueError(f"Not a valid host name: {self.flake_host!r}")
+            args += ["--flake-host", self.flake_host]
+        return args
+
+    def _helper(self) -> str:
         helper = find_helper()
         if not helper:
             raise RuntimeError("The nix-packages-gui-helper program was not found")
-        for attr in attrs:
+        return helper
+
+    def apply_command(self, config: ManagedConfig | Sequence[str]) -> list[str]:
+        if not isinstance(config, ManagedConfig):
+            config = ManagedConfig(packages=list(config))
+        for attr in config.packages:
             if not is_valid_attr(attr):
                 raise ValueError(f"Not a valid package attribute: {attr!r}")
-        return ["pkexec", helper, "apply", *sorted(set(attrs), key=str.lower)]
+        argv = ["pkexec", self._helper(), "apply", *self._location_args()]
+        for name in sorted(set(config.unfree)):
+            if not UNFREE_NAME_RE.match(name):
+                raise ValueError(f"Not a valid package name: {name!r}")
+            argv += ["--unfree", name]
+        if config.allow_all_unfree:
+            argv.append("--allow-all-unfree")
+        return argv + ["--", *sorted(set(config.packages), key=str.lower)]
 
-    def install(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
-        return run_command(self.apply_command(self.read_packages() + [attr]), on_line, None, on_progress)
+    def apply(self, config: ManagedConfig, on_line: LineCallback | None = None,
+              on_progress: ProgressCallback | None = None) -> int:
+        return run_command(self.apply_command(config), on_line, None, on_progress)
+
+    def install(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None,
+                unfree: Sequence[str] = (), allow_all_unfree: bool = False) -> int:
+        config = self.read_config()
+        config.packages.append(attr)
+        config.unfree = sorted(set(config.unfree) | set(unfree))
+        config.allow_all_unfree = config.allow_all_unfree or allow_all_unfree
+        return self.apply(config, on_line, on_progress)
 
     def remove(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
-        return run_command(self.apply_command([a for a in self.read_packages() if a != attr]), on_line, None, on_progress)
+        config = self.read_config()
+        config.packages = [a for a in config.packages if a != attr]
+        return self.apply(config, on_line, on_progress)
 
     def upgrade_all(self, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
-        helper = find_helper()
-        if not helper:
-            raise RuntimeError("The nix-packages-gui-helper program was not found")
-        return run_command(["pkexec", helper, "upgrade"], on_line, None, on_progress)
+        return run_command(["pkexec", self._helper(), "upgrade", *self._location_args()], on_line, None, on_progress)
+
+    def rollback(self, generation: int, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        return run_command(["pkexec", self._helper(), "rollback", str(int(generation))], on_line, None, on_progress)
+
+    def collect_garbage(self, older_than_days: int, on_line: LineCallback | None = None,
+                        on_progress: ProgressCallback | None = None) -> int:
+        return run_command(["pkexec", self._helper(), "gc", "--older-than", str(int(older_than_days))],
+                           on_line, None, on_progress)
+
+
+def home_manager_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return Path(base) / "home-manager"
+
+
+def write_atomic(path: Path, text: str, mode: int = 0o644) -> None:
+    """Replace ``path`` in one step. mkstemp's O_EXCL means a planted symlink can't redirect it."""
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def git_track(directory: Path, filename: str, run_as: Sequence[str] = ()) -> list[str] | None:
+    """The command that makes git (and so flakes) see a new file, if ``directory`` is a flake in git."""
+    if not (directory / "flake.nix").exists() or not (directory / ".git").exists():
+        return None
+    # Disable repo-configured helpers, which would otherwise run commands for us.
+    return [*run_as, "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "-C", str(directory), "add", "--intent-to-add", "--", filename]
+
+
+class HomeManagerBackend:
+    """Install into a Home Manager configuration and run ``home-manager switch``.
+
+    Like the system backend this keeps its own small module,
+    ``~/.config/home-manager/nix-packages-gui.nix``, which home.nix (or the
+    flake) imports once. No root access is needed.
+    """
+
+    source = "home"
+    option = "home.packages"
+
+    def __init__(self, config_dir: Path | None = None):
+        self.config_dir = Path(config_dir) if config_dir else home_manager_dir()
+
+    @property
+    def managed_file(self) -> Path:
+        return self.config_dir / MANAGED_FILE.name
+
+    def configure(self, config_dir: str) -> None:
+        self.config_dir = Path(os.path.expanduser(config_dir)) if config_dir else home_manager_dir()
+
+    @staticmethod
+    def available() -> bool:
+        return shutil.which("home-manager") is not None
+
+    def read_config(self) -> ManagedConfig:
+        try:
+            return parse_config(self.managed_file.read_text())
+        except OSError:
+            return ManagedConfig()
+
+    def list_installed(self) -> list[InstalledPackage]:
+        return [InstalledPackage(name=a, attr=a, store_paths=[], source=self.source) for a in self.read_config().packages]
+
+    def is_imported(self) -> bool:
+        return _is_imported(self.config_dir, self.managed_file)
+
+    @staticmethod
+    def bin_dir() -> str:
+        """Where Home Manager links the programs it installs."""
+        for candidate in (
+            os.path.expanduser("~/.local/state/home-manager/gcroots/current-home/home-path/bin"),
+            os.path.expanduser("~/.nix-profile/bin"),
+        ):
+            if os.path.isdir(candidate):
+                return candidate
+        return ""
+
+    def apply(self, config: ManagedConfig, on_line: LineCallback | None = None,
+              on_progress: ProgressCallback | None = None, switch: Sequence[str] = ("home-manager", "switch")) -> int:
+        text = render_config(config, self.option)
+        try:
+            previous: str | None = self.managed_file.read_text()
+        except FileNotFoundError:
+            previous = None
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        write_atomic(self.managed_file, text)
+        if on_line:
+            on_line(f"Wrote {self.managed_file} with {len(set(config.packages))} package(s).")
+        track = git_track(self.config_dir, self.managed_file.name)
+        if track:
+            run_command(track, on_line)
+        code = run_command(list(switch), on_line, None, on_progress)
+        if code != 0:
+            if on_line:
+                on_line("home-manager switch failed, so the previous package list has been restored.")
+            if previous is None:
+                self.managed_file.unlink(missing_ok=True)
+            else:
+                write_atomic(self.managed_file, previous)
+        return code
+
+    def install(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None,
+                unfree: Sequence[str] = (), allow_all_unfree: bool = False) -> int:
+        config = self.read_config()
+        config.packages.append(attr)
+        config.unfree = sorted(set(config.unfree) | set(unfree))
+        config.allow_all_unfree = config.allow_all_unfree or allow_all_unfree
+        return self.apply(config, on_line, on_progress)
+
+    def remove(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        config = self.read_config()
+        config.packages = [a for a in config.packages if a != attr]
+        return self.apply(config, on_line, on_progress)
+
+    def upgrade_all(self, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
+        if (self.config_dir / "flake.nix").exists():
+            code = run_command(["nix", "--extra-experimental-features", "nix-command flakes", "flake", "update",
+                                "--flake", str(self.config_dir)], on_line)
+            if code != 0:
+                return code
+        else:
+            code = run_command(["nix-channel", "--update"], on_line)
+            if code != 0:
+                return code
+        return run_command(["home-manager", "switch"], on_line, None, on_progress)

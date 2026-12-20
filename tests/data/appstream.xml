@@ -43,4 +43,21 @@
     <id>org.freedesktop.Platform</id>
     <name>Freedesktop Platform</name>
   </component>
+  <component type="desktop-application">
+    <id>com.example.Sketchpad</id>
+    <name>Sketchpad</name>
+    <summary>Draw on an endless canvas</summary>
+    <description>
+      <p>Sketch ideas
+         quickly.</p>
+      <p xml:lang="de">Skizzen</p>
+      <ul><li>Infinite canvas</li><li>Pressure support</li></ul>
+    </description>
+    <developer id="com.example"><name>Example Ltd</name></developer>
+    <project_license>LicenseRef-proprietary</project_license>
+    <url type="homepage">https://sketchpad.example.com/</url>
+    <icon type="remote" width="128" height="128">https://example.org/sketchpad.png</icon>
+    <categories><category>Graphics</category></categories>
+    <releases><release version="2.4.1" timestamp="1700000000"/><release version="2.4.0"/></releases>
+  </component>
 </components>

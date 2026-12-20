@@ -12,7 +12,8 @@ def load():
 
 def test_parse_components():
     apps = {a.app_id: a for a in load()}
-    assert set(apps) == {"org.mozilla.firefox", "com.visualstudio.code", "org.gnome.Calculator", "org.gnome.Weather"}
+    assert set(apps) == {"org.mozilla.firefox", "com.visualstudio.code", "org.gnome.Calculator", "org.gnome.Weather",
+                         "com.example.Sketchpad"}
     ff = apps["org.mozilla.firefox"]
     assert ff.name == "Firefox"  # untranslated name, not the German one
     assert ff.summary == "Fast, Private & Safe Web Browser"
@@ -23,6 +24,11 @@ def test_parse_components():
     assert ff.icon_url == "https://dl.flathub.org/media/icons/128x128/org.mozilla.firefox.png"
     assert apps["com.visualstudio.code"].icon_url == "https://example.org/code.png"
     assert apps["org.gnome.Weather"].icon_url == ""
+    sketch = apps["com.example.Sketchpad"]
+    assert sketch.description == "Sketch ideas quickly.\n\n• Infinite canvas\n• Pressure support"
+    assert sketch.developer == "Example Ltd"
+    assert sketch.version == "2.4.1"
+    assert sketch.proprietary and not ff.proprietary
 
 
 def test_normalize_url():
