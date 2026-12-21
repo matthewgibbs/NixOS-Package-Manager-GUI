@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,11 +61,14 @@ def cache_dir() -> Path:
     return path
 
 
-def detect_channel(version_output: str | None = None) -> str:
+def detect_channel(version_output: str | None = None, today: time.struct_time | None = None) -> str:
     """Pick the channel that matches the running system.
 
     ``nixos-version`` prints something like ``25.11.20251201.abcdef (Xantusia)``.
     Pre-release versions (``26.05pre...``) mean the system follows unstable.
+    A system built from a flake on unstable has no ``pre`` marker: it reports the
+    next release (``27.05.20261215.abcdef``), which has no channel yet, so any
+    version newer than the latest stable release also means unstable.
     Anything that isn't NixOS gets ``nixpkgs-unstable``.
     """
     if version_output is None:
@@ -79,7 +83,25 @@ def detect_channel(version_output: str | None = None) -> str:
         return "nixpkgs-unstable"
     if match.group(2):
         return "nixos-unstable"
+    if _release_key(match.group(1)) > _release_key(latest_stable_channel(today)):
+        return "nixos-unstable"
     return f"nixos-{match.group(1)}"
+
+
+def _release_key(release: str) -> tuple[int, int]:
+    """``"nixos-26.11"`` or ``"26.11"`` as ``(26, 11)``, for comparing releases."""
+    year, month = release.removeprefix("nixos-").split(".")[:2]
+    return int(year), int(month)
+
+
+def normalize_channel(text: str) -> str:
+    """Turn what people type into a channel name: ``unstable``, ``26.11`` or a full name."""
+    text = text.strip().strip("/")
+    if text.lower() == "unstable":
+        return "nixos-unstable"
+    if re.fullmatch(r"\d{2}\.\d{2}(-small)?", text):
+        return f"nixos-{text}"
+    return text
 
 
 def latest_stable_channel(today: time.struct_time | None = None) -> str:
@@ -91,6 +113,17 @@ def latest_stable_channel(today: time.struct_time | None = None) -> str:
     if today.tm_mon >= 6:
         return f"nixos-{year:02d}.05"
     return f"nixos-{year - 1:02d}.11"
+
+
+class ChannelNotFound(Exception):
+    """channels.nixos.org has no package list for this channel."""
+
+    def __init__(self, channel: str):
+        super().__init__(
+            f"There’s no package list for the channel “{channel}”. "
+            f"Channels look like nixos-unstable, nixpkgs-unstable or {latest_stable_channel()}."
+        )
+        self.channel = channel
 
 
 @dataclass
@@ -380,13 +413,20 @@ class Catalog:
 
     def refresh(self, channel: str, progress: ProgressCallback | None = None) -> int:
         """Download the package list for ``channel`` and rebuild the database."""
+        channel = normalize_channel(channel)
         if not CHANNEL_RE.match(channel):
             raise ValueError(f"Not a valid channel name: {channel!r}")
         url = CHANNEL_URL.format(channel=channel)
         if progress:
             progress(f"Downloading package list for {channel}", 0.0)
         with tempfile.TemporaryFile() as tmp:
-            with urllib.request.urlopen(url, timeout=60) as response:
+            try:
+                response = urllib.request.urlopen(url, timeout=60)
+            except urllib.error.HTTPError as err:
+                if err.code in (403, 404):
+                    raise ChannelNotFound(channel) from err
+                raise
+            with response:
                 total = int(response.headers.get("Content-Length") or 0)
                 done = 0
                 while chunk := response.read(1 << 16):
