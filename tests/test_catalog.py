@@ -1,5 +1,6 @@
 import io
 import json
+import time
 
 import brotli
 
@@ -50,6 +51,40 @@ def test_detect_channel():
     assert detect_channel("25.11.20251201.abcdef (Xantusia)\n") == "nixos-25.11"
     assert detect_channel("26.05pre123456.abcdef (Yarara)") == "nixos-unstable"
     assert detect_channel("") == "nixpkgs-unstable"
+
+
+def test_detect_channel_flake_unstable():
+    # A flake build of unstable reports the next release with no "pre" marker.
+    dec_2026 = time.strptime("2026-12-21", "%Y-%m-%d")
+    assert detect_channel("27.05.20261215.23bf328 (Zebra)", dec_2026) == "nixos-unstable"
+    assert detect_channel("26.11.20261215.278fc09 (Yarara)", dec_2026) == "nixos-26.11"
+    assert detect_channel("26.05.20261101.048a61b (Yarara)", dec_2026) == "nixos-26.05"
+
+
+def test_normalize_channel():
+    from nix_packages_gui.catalog import normalize_channel
+
+    assert normalize_channel(" unstable ") == "nixos-unstable"
+    assert normalize_channel("26.11") == "nixos-26.11"
+    assert normalize_channel("26.11-small") == "nixos-26.11-small"
+    assert normalize_channel("nixpkgs-unstable") == "nixpkgs-unstable"
+    assert normalize_channel("") == ""
+
+
+def test_refresh_missing_channel_says_so(tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    import pytest
+
+    from nix_packages_gui.catalog import ChannelNotFound
+
+    def not_found(url, timeout=None):
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", not_found)
+    with pytest.raises(ChannelNotFound, match="nixos-27.05"):
+        Catalog(tmp_path / "c.sqlite").refresh("27.05")
 
 
 def test_package_from_json_fields():

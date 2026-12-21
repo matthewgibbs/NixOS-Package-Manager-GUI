@@ -20,7 +20,7 @@ from .backends import (
     unfree_names,
 )
 from .appstream import CATEGORIES
-from .catalog import Catalog, Package, detect_channel, group_results, latest_stable_channel
+from .catalog import Catalog, ChannelNotFound, Package, detect_channel, normalize_channel, group_results, latest_stable_channel
 from .flatpak import FlatpakBackend
 from .operations import Operation, OperationQueue
 from .pages import HistoryView, ReviewsSection, stars_text
@@ -517,7 +517,7 @@ class Window(Adw.ApplicationWindow):
     # -- catalog ----------------------------------------------------------------
 
     def refresh_catalog(self) -> None:
-        channel = self.settings.channel or detect_channel()
+        channel = normalize_channel(self.settings.channel) or detect_channel()
         self.catalog_retry.set_visible(False)
         self.loading_status.set_title("Getting the package list")
         self.loading_status.set_description(f"Downloading every package in {channel}. This takes about a minute.")
@@ -549,10 +549,10 @@ class Window(Adw.ApplicationWindow):
             if isinstance(result, Exception):
                 self.loading_status.set_title("Couldn’t get the package list")
                 # StatusPage descriptions are Pango markup; errors like "<urlopen error ...>" aren't.
-                self.loading_status.set_description(
-                    GLib.markup_escape_text(str(result))
-                    + "\n\nCheck your internet connection, or pick another channel in Preferences."
-                )
+                hint = ("Change the channel in Preferences, or leave it empty to match your system."
+                        if isinstance(result, ChannelNotFound) else
+                        "Check your internet connection, or pick another channel in Preferences.")
+                self.loading_status.set_description(GLib.markup_escape_text(str(result)) + "\n\n" + hint)
                 self.catalog_retry.set_visible(True)
                 return
             with self.catalog_lock:
@@ -1812,7 +1812,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self.add_toast(Adw.Toast(title=GLib.markup_escape_text(text)))
 
     def _on_channel_apply(self, row) -> None:
-        self.window.settings.channel = row.get_text().strip()
+        self.window.settings.channel = normalize_channel(row.get_text())
+        row.set_text(self.window.settings.channel)
         self.window.settings.save()
         self.close()
         self.window.refresh_catalog()
