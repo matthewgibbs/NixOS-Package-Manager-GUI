@@ -9,7 +9,7 @@ from typing import Callable
 
 from gi.repository import GLib, GObject
 
-from .backends import LineCallback, ProgressCallback
+from .backends import CancelToken, LineCallback, ProgressCallback, cancellable
 
 
 @dataclass
@@ -19,7 +19,7 @@ class Operation:
     """Does the work, reporting output lines and progress; returns an exit code."""
     on_done: Callable[["Operation"], None] | None = None
     log: list[str] = field(default_factory=list)
-    status: str = "queued"  # queued, running, done, failed
+    status: str = "queued"  # queued, running, done, failed, cancelled
     started: float = 0.0
     attr: str = ""
     progress: float | None = None
@@ -28,9 +28,10 @@ class Operation:
     done_message: str = ""
     failed_message: str = ""
     kind: str = "change"
+    """"change" installs, removes or updates ``attr``; "try" only builds it to try."""
     installs: bool = False
     """True for an install, so the finished toast can offer to open the app."""
-    """"change" installs, removes or updates ``attr``; "try" only builds it to try."""
+    token: CancelToken = field(default_factory=CancelToken)
 
 
 class OperationQueue(GObject.Object):
@@ -62,6 +63,18 @@ class OperationQueue(GObject.Object):
         self.emit("changed")
         self._maybe_start()
 
+    def cancel(self, op: Operation) -> None:
+        """Take a waiting operation off the queue, or ask the running one to stop."""
+        with self._lock:
+            waiting = op.status == "queued"
+            if waiting:
+                op.status = "cancelled"
+        if waiting:
+            self.emit("finished", op)
+        elif op.status == "running":
+            op.token.cancel()
+        self.emit("changed")
+
     def _maybe_start(self) -> None:
         with self._lock:
             if self._running:
@@ -70,7 +83,7 @@ class OperationQueue(GObject.Object):
             if op is None:
                 return
             self._running = True
-        op.status = "running"
+            op.status = "running"
         op.started = time.time()
         self.emit("changed")
         threading.Thread(target=self._work, args=(op,), daemon=True).start()
@@ -83,7 +96,8 @@ class OperationQueue(GObject.Object):
             GLib.idle_add(self._set_progress, op, fraction, text)
 
         try:
-            code = op.run(on_line, on_progress)
+            with cancellable(op.token):
+                code = op.run(on_line, on_progress)
         except Exception as err:  # report anything, never kill the queue
             on_line(f"Error: {err}")
             code = 1
@@ -107,7 +121,8 @@ class OperationQueue(GObject.Object):
         return None
 
     def _finish(self, op: Operation, code: int) -> bool:
-        op.status = "done" if code == 0 else "failed"
+        # It may have finished before the request to stop reached it, and then it is simply done.
+        op.status = "done" if code == 0 else "cancelled" if op.token.cancelled else "failed"
         with self._lock:
             self._running = False
         if op.on_done:

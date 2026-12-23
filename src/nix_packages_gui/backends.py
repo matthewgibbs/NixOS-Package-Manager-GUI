@@ -13,7 +13,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
@@ -24,7 +27,7 @@ ProgressCallback = Callable[[float | None, str], None]
 # Attribute paths we accept: firefox, python313Packages.requests, kdePackages.kate,
 # _1password-gui. No quotes, spaces or other Nix syntax, so we can safely write them
 # into a Nix file and pass them on a command line.
-ATTR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'-]*(\.[A-Za-z_][A-Za-z0-9_'-]*)*$")
+ATTR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'-]*(\.[A-Za-z_][A-Za-z0-9_'-]*)*\Z")
 
 MANAGED_FILE = Path("/etc/nixos/nix-packages-gui.nix")
 MANAGED_HEADER = "# Managed by Nix Packages (nix-packages-gui). Changes made here may be overwritten."
@@ -50,7 +53,7 @@ class InstalledPackage:
     """nixpkgs attribute path, when known."""
     store_paths: list[str]
     source: str
-    """"profile", "system", "home" or "flatpak"."""
+    """"profile", "system", "home", "flatpak", or "config" for the user's own configuration (see inventory.py)."""
     known_version: str = ""
     """The version, when the backend reports it directly (Flatpak)."""
     origin: str = ""
@@ -103,8 +106,60 @@ def system_store_path(program: str, sw_bin: str = "/run/current-system/sw/bin") 
     return "/".join(path.split("/")[:4])
 
 
-STORE_PATH_RE = re.compile(r"^/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+$")
+STORE_PATH_RE = re.compile(r"^/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+\Z")
 PERCENT_RE = re.compile(r"(\d{1,3})\s?%")
+
+
+class CancelToken:
+    """Lets another thread stop the commands an operation runs (see :func:`cancellable`).
+
+    An ordinary command gets SIGINT, like pressing Ctrl+C. The privileged helper
+    runs as root, so it can't be signalled: it is sent a line on its standard
+    input instead, and decides for itself whether it is still safe to stop.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self.cancelled = False
+
+    def attach(self, proc: subprocess.Popen | None) -> None:
+        with self._lock:
+            self._proc = proc
+            if proc is not None and self.cancelled:
+                self._stop(proc)
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self.cancelled:
+                return
+            self.cancelled = True
+            if self._proc is not None:
+                self._stop(self._proc)
+
+    @staticmethod
+    def _stop(proc: subprocess.Popen) -> None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write("cancel\n")
+                proc.stdin.flush()
+            else:
+                os.killpg(proc.pid, signal.SIGINT)
+        except (OSError, ValueError):
+            pass  # it has already finished
+
+
+_current = threading.local()
+
+
+@contextmanager
+def cancellable(token: CancelToken):
+    """Every run_command call in this thread can be stopped through ``token``."""
+    _current.token = token
+    try:
+        yield token
+    finally:
+        _current.token = None
 
 
 def run_command(
@@ -125,7 +180,10 @@ def run_command(
     from .progress import NixProgress
 
     tracker = NixProgress()
-    last: tuple[int, str] | None = None
+    token: CancelToken | None = getattr(_current, "token", None)
+    if token is not None and token.cancelled:
+        return 130
+    privileged = argv[0] == "pkexec"
     full_env = dict(os.environ)
     if env:
         full_env.update(env)
@@ -136,7 +194,9 @@ def run_command(
             list(argv),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if privileged else subprocess.DEVNULL,
+            # A group of its own, so cancelling reaches scripts' children (home-manager) and not us.
+            process_group=None if privileged else 0,
             env=full_env,
             text=True,
             errors="replace",
@@ -146,6 +206,23 @@ def run_command(
         if on_line:
             on_line(f"Could not run {argv[0]}: {err}")
         return 127
+    if token is not None:
+        token.attach(proc)
+    try:
+        return _follow(proc, tracker, on_line, on_progress, percent_progress)
+    finally:
+        if token is not None:
+            token.attach(None)
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+
+def _follow(proc: subprocess.Popen, tracker, on_line: LineCallback | None,
+            on_progress: ProgressCallback | None, percent_progress: bool) -> int:
+    last: tuple[int, str] | None = None
     assert proc.stdout is not None
     for line in proc.stdout:
         line = line.rstrip("\n")
@@ -314,10 +391,13 @@ class ProfileBackend:
             raise ValueError(f"Not a valid profile element name: {name!r}")
         return self._base() + ["profile", "remove", name]
 
-    def upgrade_command(self, name: str | None = None) -> list[str]:
+    def upgrade_command(self, name: str | None = None, allow_unfree: bool = False,
+                        allow_insecure: bool = False) -> tuple[list[str], dict[str, str]]:
+        """Nix evaluates a package again to update it, so unfree ones have to be allowed again."""
         if name is not None and (not name or name.startswith("-")):
             raise ValueError(f"Not a valid profile element name: {name!r}")
-        return self._base() + ["profile", "upgrade", name if name else "--all"]
+        argv = self._base() + ["profile", "upgrade", name if name else "--all"]
+        return argv, self._allow(argv, allow_unfree, allow_insecure)
 
     def install(self, attr: str, on_line: LineCallback | None = None, allow_unfree: bool = False,
                 allow_insecure: bool = False, on_progress: ProgressCallback | None = None,
@@ -328,11 +408,11 @@ class ProfileBackend:
     def remove(self, name: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
         return run_command(self.remove_command(name), on_line, None, on_progress)
 
-    def upgrade(self, name: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
-        return run_command(self.upgrade_command(name), on_line, None, on_progress)
-
-    def upgrade_all(self, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
-        return run_command(self.upgrade_command(), on_line, None, on_progress)
+    def upgrade(self, name: str | None, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None,
+                allow_unfree: bool = False, allow_insecure: bool = False) -> int:
+        """Update one package, or all of them when ``name`` is None."""
+        argv, env = self.upgrade_command(name, allow_unfree, allow_insecure)
+        return run_command(argv, on_line, env, on_progress)
 
 
 # -- managed configuration files (NixOS and Home Manager) -------------------
@@ -340,8 +420,31 @@ class ProfileBackend:
 UNFREE_BEGIN = "# BEGIN UNFREE"
 UNFREE_END = "# END UNFREE"
 # Package names as lib.getName returns them: steam, google-chrome, nvidia-x11.
-UNFREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
-FLAKE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+UNFREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*\Z")
+FLAKE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+CONFIG_BEGIN = "# BEGIN CONFIG"
+CONFIG_END = "# END CONFIG"
+# NixOS options the app may switch on or off. Only on/off options in these four sets,
+# spelled out in full: nothing that could hold Nix code.
+OPTION_RE = re.compile(r"^(programs|services|virtualisation|hardware)(\.[A-Za-z_][A-Za-z0-9_-]*)+\Z")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
+# Groups that give access to one program's devices or service (see options.py).
+ALLOWED_GROUPS = ("docker", "libvirtd", "vboxusers", "wireshark")
+
+
+def check_option(path: str) -> str:
+    if not OPTION_RE.match(path):
+        raise ValueError(f"Not an option this app can set: {path!r}")
+    return path
+
+
+def check_membership(member: str) -> tuple[str, str]:
+    """Split ``user:group``, allowing only the groups in ALLOWED_GROUPS."""
+    user, _, group = member.partition(":")
+    if not USER_RE.match(user) or group not in ALLOWED_GROUPS:
+        raise ValueError(f"Not a group membership this app can set: {member!r}")
+    return user, group
 
 
 @dataclass
@@ -352,9 +455,45 @@ class ManagedConfig:
     unfree: list[str] = field(default_factory=list)
     """Names allowed through nixpkgs.config.allowUnfreePredicate."""
     allow_all_unfree: bool = False
+    options: dict[str, dict[str, bool]] = field(default_factory=dict)
+    """Additional config: for each package, the NixOS options set for it."""
+    groups: dict[str, list[str]] = field(default_factory=dict)
+    """Additional config: for each package, "user:group" memberships."""
+
+    @property
+    def attrs(self) -> list[str]:
+        """Every package this file installs, through the package list or through an option."""
+        return list(dict.fromkeys([*self.packages, *self.options, *self.groups]))
+
+    def drop(self, attr: str) -> None:
+        self.packages = [a for a in self.packages if a != attr]
+        self.options.pop(attr, None)
+        self.groups.pop(attr, None)
+
+    def set_extra(self, attr: str, options: dict[str, bool], groups: Sequence[str]) -> None:
+        """Replace the additional config for ``attr``. An option two packages share has one value."""
+        self.options.pop(attr, None)
+        self.groups.pop(attr, None)
+        for other in self.options.values():
+            other.update({path: value for path, value in options.items() if path in other})
+        if options:
+            self.options[attr] = dict(options)
+        if groups:
+            self.groups[attr] = list(groups)
 
     def allows_unfree(self, name: str) -> bool:
         return self.allow_all_unfree or name in self.unfree
+
+
+@dataclass
+class ExtraConfig:
+    """The additional config chosen for one package."""
+
+    options: dict[str, bool] = field(default_factory=dict)
+    groups: list[str] = field(default_factory=list)
+    provides_package: bool = False
+    """The option installs the package itself (programs.steam.enable), so listing it too would
+    add a second copy without the module's changes."""
 
 
 def unfree_names(pname: str) -> list[str]:
@@ -365,11 +504,15 @@ def unfree_names(pname: str) -> list[str]:
 
 
 def render_module(attrs: Sequence[str], unfree: Sequence[str] = (), allow_all_unfree: bool = False,
-                  option: str = "environment.systemPackages") -> str:
+                  option: str = "environment.systemPackages",
+                  options: dict[str, dict[str, bool]] | None = None,
+                  groups: dict[str, list[str]] | None = None) -> str:
     """Render the module that holds the packages chosen in the app.
 
     ``option`` is ``environment.systemPackages`` for NixOS or ``home.packages``
     for Home Manager. Unfree packages the user agreed to are allowed by name.
+    ``options`` and ``groups`` are the additional NixOS config chosen for a
+    package; a comment on each line says which package it is for.
     """
     for attr in attrs:
         if not is_valid_attr(attr):
@@ -400,26 +543,80 @@ def render_module(attrs: Sequence[str], unfree: Sequence[str] = (), allow_all_un
             lines += [f'    "{name}"' for name in sorted(set(unfree))]
             lines.append("  ];")
         lines.append(f"  {UNFREE_END}")
+    lines += _render_extra(options or {}, groups or {}, option)
     lines += ["}", ""]
     return "\n".join(lines)
 
 
+def _render_extra(options: dict[str, dict[str, bool]], groups: dict[str, list[str]], option: str) -> list[str]:
+    values: dict[str, bool] = {}
+    owners: dict[str, set[str]] = {}
+    members: dict[str, dict[str, set[str]]] = {}  # user -> group -> packages
+    for attr in [*options, *groups]:
+        if not is_valid_attr(attr):
+            raise ValueError(f"Not a valid package attribute: {attr!r}")
+    for attr, settings in options.items():
+        for path, value in settings.items():
+            check_option(path)
+            if values.setdefault(path, value) != value:
+                raise ValueError(f"{path} can't be both on and off")
+            owners.setdefault(path, set()).add(attr)
+    for attr, memberships in groups.items():
+        for member in memberships:
+            user, group = check_membership(member)
+            members.setdefault(user, {}).setdefault(group, set()).add(attr)
+    if not values and not members:
+        return []
+    if not option.startswith("environment"):
+        raise ValueError("Additional config needs NixOS, not Home Manager")
+    lines = [f"  {CONFIG_BEGIN}"]
+    for path in sorted(values):
+        lines.append(f"  {path} = {'true' if values[path] else 'false'}; # for {' '.join(sorted(owners[path]))}")
+    for user in sorted(members):
+        lines.append(f'  users.users."{user}".extraGroups = [')
+        lines += [f'    "{group}" # for {" ".join(sorted(for_))}' for group, for_ in sorted(members[user].items())]
+        lines.append("  ];")
+    lines.append(f"  {CONFIG_END}")
+    return lines
+
+
 def render_config(config: ManagedConfig, option: str = "environment.systemPackages") -> str:
-    return render_module(config.packages, config.unfree, config.allow_all_unfree, option)
+    return render_module(config.packages, config.unfree, config.allow_all_unfree, option, config.options, config.groups)
+
+
+_SETTING_LINE_RE = re.compile(r"(\S+) = (true|false); # for (.+)")
+_USER_LINE_RE = re.compile(r'users\.users\."([^"]+)"\.extraGroups = \[')
+_GROUP_LINE_RE = re.compile(r'"([^"]+)" # for (.+)')
+
+
+def _parse_extra(config: ManagedConfig, line: str, user: str) -> str:
+    """Read one line of the additional config section. Returns the user whose groups follow."""
+    if match := _SETTING_LINE_RE.fullmatch(line):
+        if OPTION_RE.match(match[1]):
+            for attr in filter(is_valid_attr, match[3].split()):
+                config.options.setdefault(attr, {})[match[1]] = match[2] == "true"
+    elif match := _USER_LINE_RE.fullmatch(line):
+        return match[1] if USER_RE.match(match[1]) else ""
+    elif user and (match := _GROUP_LINE_RE.fullmatch(line)) and match[1] in ALLOWED_GROUPS:
+        for attr in filter(is_valid_attr, match[2].split()):
+            config.groups.setdefault(attr, []).append(f"{user}:{match[1]}")
+    return user
 
 
 def parse_config(text: str) -> ManagedConfig:
     """Read a file written by :func:`render_module` back."""
     config = ManagedConfig()
-    section = ""
+    section = user = ""
     for raw in text.splitlines():
         line = raw.strip()
-        if line in (BEGIN_MARKER, UNFREE_BEGIN):
+        if line in (BEGIN_MARKER, UNFREE_BEGIN, CONFIG_BEGIN):
             section = line
-        elif line in (END_MARKER, UNFREE_END):
+        elif line in (END_MARKER, UNFREE_END, CONFIG_END):
             section = ""
         elif section == BEGIN_MARKER and line and not line.startswith("#") and is_valid_attr(line):
             config.packages.append(line)
+        elif section == CONFIG_BEGIN:
+            user = _parse_extra(config, line, user)
         elif section == UNFREE_BEGIN:
             if line.startswith("nixpkgs.config.allowUnfree ") and "true" in line:
                 config.allow_all_unfree = True
@@ -503,7 +700,7 @@ class SystemBackend:
         return self.read_config().packages
 
     def list_installed(self) -> list[InstalledPackage]:
-        return [InstalledPackage(name=a, attr=a, store_paths=[], source=self.source) for a in self.read_packages()]
+        return [InstalledPackage(name=a, attr=a, store_paths=[], source=self.source) for a in self.read_config().attrs]
 
     def is_imported(self) -> bool:
         return _is_imported(self.config_dir, self.managed_file)
@@ -537,6 +734,13 @@ class SystemBackend:
             argv += ["--unfree", name]
         if config.allow_all_unfree:
             argv.append("--allow-all-unfree")
+        for attr, settings in sorted(config.options.items()):
+            for path, value in sorted(settings.items()):
+                argv += ["--option", f"{attr}:{check_option(path)}={'true' if value else 'false'}"]
+        for attr, memberships in sorted(config.groups.items()):
+            for member in memberships:
+                check_membership(member)
+                argv += ["--group", f"{attr}:{member}"]
         return argv + ["--", *sorted(set(config.packages), key=str.lower)]
 
     def apply(self, config: ManagedConfig, on_line: LineCallback | None = None,
@@ -544,16 +748,22 @@ class SystemBackend:
         return run_command(self.apply_command(config), on_line, None, on_progress)
 
     def install(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None,
-                unfree: Sequence[str] = (), allow_all_unfree: bool = False) -> int:
+                unfree: Sequence[str] = (), allow_all_unfree: bool = False,
+                extra: "ExtraConfig | None" = None) -> int:
+        """Add ``attr``. With ``extra``, also set its additional config (replacing what was set before)."""
         config = self.read_config()
-        config.packages.append(attr)
+        if extra is not None:
+            config.drop(attr)
+            config.set_extra(attr, extra.options, extra.groups)
+        if extra is None or not extra.provides_package or not extra.options:
+            config.packages.append(attr)
         config.unfree = sorted(set(config.unfree) | set(unfree))
         config.allow_all_unfree = config.allow_all_unfree or allow_all_unfree
         return self.apply(config, on_line, on_progress)
 
     def remove(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
         config = self.read_config()
-        config.packages = [a for a in config.packages if a != attr]
+        config.drop(attr)
         return self.apply(config, on_line, on_progress)
 
     def upgrade_all(self, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
@@ -679,7 +889,7 @@ class HomeManagerBackend:
 
     def remove(self, attr: str, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:
         config = self.read_config()
-        config.packages = [a for a in config.packages if a != attr]
+        config.drop(attr)
         return self.apply(config, on_line, on_progress)
 
     def upgrade_all(self, on_line: LineCallback | None = None, on_progress: ProgressCallback | None = None) -> int:

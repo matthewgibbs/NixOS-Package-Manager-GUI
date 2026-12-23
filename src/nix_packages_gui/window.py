@@ -8,11 +8,13 @@ from typing import Callable
 
 from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
-from . import APP_NAME, images, trying, updates
+from . import APP_NAME, images, inventory, preview, trying, updates
 from .backends import (
     FLAKE_HOST_RE,
+    ExtraConfig,
     HomeManagerBackend,
     InstalledPackage,
+    ManagedConfig,
     ProfileBackend,
     SystemBackend,
     current_system,
@@ -21,6 +23,7 @@ from .backends import (
 )
 from .appstream import CATEGORIES
 from .catalog import Catalog, ChannelNotFound, Package, detect_channel, normalize_channel, group_results, latest_stable_channel
+from .dialogs import AdditionalConfigGroup, ChangeDialog
 from .flatpak import FlatpakBackend
 from .operations import Operation, OperationQueue
 from .pages import HistoryView, ReviewsSection, stars_text
@@ -67,7 +70,10 @@ SOURCE_LABELS = {
     "home": "Installed with Home Manager",
     "system": "Installed system-wide",
     "flatpak": "Flatpak apps",
+    "config": "In your own configuration",
 }
+REFRESH_AFTER = 24 * 3600
+"""Refresh the package list in the background when it is older than this, in seconds."""
 FLATPAK_SETUP = "services.flatpak.enable = true;"
 
 
@@ -168,6 +174,9 @@ class Window(Adw.ApplicationWindow):
         self.known: dict[str, Package] = {}
         self.updates: dict[tuple[str, str], str] = {}  # (source, attr) -> newer version
         self.items: dict[str, list[InstalledPackage]] = {s: [] for s in SOURCE_LABELS}
+        self.held: dict[str, str] = {}  # attr -> version that needs a system update first
+        self.system_config = ManagedConfig()
+        self.refreshing = False
         self.search_serial = 0
         self.result_rows: list[PackageRow] = []
         self.detail_page: DetailPage | None = None
@@ -182,8 +191,10 @@ class Window(Adw.ApplicationWindow):
         self.reload_installed()
         if self.catalog.is_ready():
             self._show_catalog_ready()
+            self._auto_refresh()
         else:
             self.refresh_catalog()
+        GLib.timeout_add_seconds(3600, self._auto_refresh)
 
     # -- layout ---------------------------------------------------------------
 
@@ -240,6 +251,11 @@ class Window(Adw.ApplicationWindow):
 
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
+        # A thin line under the header while the package list refreshes, so browsing can carry on.
+        self.refresh_bar = Gtk.ProgressBar(visible=False)
+        self.refresh_bar.add_css_class("osd")
+        self.refresh_bar.update_property([Gtk.AccessibleProperty.LABEL], ["Refreshing the package list"])
+        toolbar.add_top_bar(self.refresh_bar)
         toolbar.add_top_bar(self.banner)
         toolbar.set_content(self.stack)
         switcher_bar = Adw.ViewSwitcherBar(stack=self.stack)
@@ -394,7 +410,8 @@ class Window(Adw.ApplicationWindow):
         self.stack.set_visible_child_name("explore")
         self.search_entry.grab_focus()
 
-    def _show_catalog_ready(self) -> None:
+    def _show_catalog_ready(self, keep_page: bool = False) -> None:
+        """Fill the front page. ``keep_page`` leaves search results on screen as they are."""
         channel = self.catalog.info("channel") or "nixpkgs"
         updated = self.catalog.info("updated")
         when = time.strftime("%d %B %Y", time.localtime(int(updated))) if updated else "unknown"
@@ -402,6 +419,8 @@ class Window(Adw.ApplicationWindow):
         self.search_entry.set_placeholder_text(f"Search {count:,} packages")
         self.front_caption.set_label(f"{count:,} packages from {channel}, updated {when}.")
         self._fill_featured()
+        if keep_page:
+            return
         if self.search_entry.get_text().strip():
             self._on_search_changed(self.search_entry)
         else:
@@ -410,7 +429,8 @@ class Window(Adw.ApplicationWindow):
     def show_category(self, key: str, label: str) -> None:
         with self.catalog_lock:
             apps = self.catalog.in_category(key, flathub=self.settings.show_flathub)
-        page = CategoryPage(label, apps, self)
+            ratings = self.catalog.ratings(apps)
+        page = CategoryPage(label, apps, ratings, self)
         self.category_page = page
         page.connect("hidden", lambda p: setattr(self, "category_page", None) if self.category_page is p else None)
         self.nav.push(page)
@@ -516,8 +536,29 @@ class Window(Adw.ApplicationWindow):
 
     # -- catalog ----------------------------------------------------------------
 
-    def refresh_catalog(self) -> None:
+    def _auto_refresh(self) -> bool:
+        """Refresh an old package list quietly. Runs at start and then every hour."""
+        from gi.repository import Gio
+
+        network = Gio.NetworkMonitor.get_default()
+        updated = int(self.catalog.info("updated") or 0) if self.catalog.is_ready() else 0
+        if (self.settings.auto_refresh and updated and time.time() - updated > REFRESH_AFTER
+                and network.get_network_available() and not network.get_network_metered()):
+            self.refresh_catalog(quiet=True)
+        return True  # keep the timer going
+
+    def refresh_catalog(self, quiet: bool = False) -> None:
+        """Download the package list again. With one already here, that happens in the background.
+
+        ``quiet`` is for refreshes nobody asked for: it says nothing when it finishes or fails.
+        """
+        if self.refreshing:
+            return
+        self.refreshing = True
         channel = normalize_channel(self.settings.channel) or detect_channel()
+        if self.catalog.is_ready():
+            self._refresh_in_background(channel, quiet)
+            return
         self.catalog_retry.set_visible(False)
         self.loading_status.set_title("Getting the package list")
         self.loading_status.set_description(f"Downloading every package in {channel}. This takes about a minute.")
@@ -526,26 +567,8 @@ class Window(Adw.ApplicationWindow):
         self.explore_stack.set_visible_child_name("loading")
         self.stack.set_visible_child_name("explore")
 
-        def progress(text: str, fraction: float | None) -> None:
-            def update():
-                self.catalog_progress.set_text(text)
-                if fraction is None:
-                    self.catalog_progress.pulse()
-                else:
-                    self.catalog_progress.set_fraction(fraction)
-                return False
-
-            GLib.idle_add(update)
-
-        def work():
-            # Build into a separate Catalog so searches keep using the old one meanwhile.
-            fresh = Catalog(self.catalog.path)
-            try:
-                return fresh.refresh(channel, progress)
-            finally:
-                fresh.close()
-
         def done(result):
+            self.refreshing = False
             if isinstance(result, Exception):
                 self.loading_status.set_title("Couldn’t get the package list")
                 # StatusPage descriptions are Pango markup; errors like "<urlopen error ...>" aren't.
@@ -559,8 +582,53 @@ class Window(Adw.ApplicationWindow):
                 self.catalog.close()
             self.toast(f"Package list updated: {result:,} packages")
             self._show_catalog_ready()
+            self.reload_installed()
+
+        self._download_catalog(channel, self.catalog_progress, done)
+
+    def _download_catalog(self, channel: str, bar: Gtk.ProgressBar, done: Callable) -> None:
+        def progress(text: str, fraction: float | None) -> None:
+            def update():
+                bar.set_text(text)
+                if fraction is None:
+                    bar.pulse()
+                else:
+                    bar.set_fraction(fraction)
+                return False
+
+            GLib.idle_add(update)
+
+        def work():
+            # Build into a separate Catalog so searches keep using the old one meanwhile.
+            fresh = Catalog(self.catalog.path)
+            try:
+                return fresh.refresh(channel, progress)
+            finally:
+                fresh.close()
 
         run_in_thread(work, done)
+
+    def _refresh_in_background(self, channel: str, quiet: bool) -> None:
+        self.refresh_bar.set_fraction(0)
+        self.refresh_bar.set_visible(True)
+        if not quiet:
+            self.toast("Refreshing the package list…")
+
+        def done(result):
+            self.refreshing = False
+            self.refresh_bar.set_visible(False)
+            if isinstance(result, Exception):
+                if not quiet:
+                    self.toast(f"Couldn’t refresh the package list. {result}")
+                return
+            with self.catalog_lock:
+                self.catalog.close()
+            if not quiet:
+                self.toast(f"Package list updated: {result:,} packages")
+            self._show_catalog_ready(keep_page=True)
+            self.reload_installed()
+
+        self._download_catalog(channel, self.refresh_bar, done)
 
     # -- installed --------------------------------------------------------------
 
@@ -574,6 +642,8 @@ class Window(Adw.ApplicationWindow):
                        "Update system", "Nothing installed system-wide through this app yet."),
             "flatpak": ("Apps from Flathub, installed as Flatpaks.",
                         "Update all", "No Flatpak apps installed."),
+            "config": ("Packages from your own NixOS or Home Manager configuration. "
+                       "They update with the system, and you remove them by editing that configuration.", "", ""),
         }
         # source -> (group, rows, update button, button label, empty text)
         self.installed_groups: dict[str, tuple[Adw.PreferencesGroup, list[Gtk.Widget], Gtk.Button, str, str]] = {}
@@ -595,6 +665,7 @@ class Window(Adw.ApplicationWindow):
             "home": self.home_available,
             "system": self.system_available,
             "flatpak": self.flatpak_available,
+            "config": self.system_available or self.home_available,
         }[source]
 
     def reload_installed(self) -> None:
@@ -612,8 +683,13 @@ class Window(Adw.ApplicationWindow):
             # Look up each package in the catalog once, and find the versions of system
             # and Home Manager packages from the store path that provides their main program.
             known: dict[str, Package] = {}
+            store_paths = [p for env in inventory.environments(self.system_available, self.home_available)
+                           for p in inventory.references(env)]
+            items["config"] = []
             with self.catalog_lock:
                 if self.catalog.is_ready():
+                    managed = [i.attr for source in ("system", "home") for i in items[source]]
+                    items["config"] = inventory.configured_packages(store_paths, self.catalog.attr_for, managed)
                     for item in [i for group in items.values() for i in group]:
                         if item.attr and item.attr not in known:
                             pkg = self.catalog.get(item.attr)
@@ -628,7 +704,7 @@ class Window(Adw.ApplicationWindow):
                         if path:
                             item.store_paths = [path]
             flatpak_updates = self.flatpak.updates() if items["flatpak"] else {}
-            return items, imported, known, flatpak_updates
+            return items, imported, known, flatpak_updates, updates.load_held(), self.system.read_config()
 
         def done(result):
             if isinstance(result, Exception):
@@ -642,7 +718,7 @@ class Window(Adw.ApplicationWindow):
         run_in_thread(work, done)
 
     def _apply_installed(self, result) -> None:
-        self.items, imported, self.known, flatpak_updates = result
+        self.items, imported, self.known, flatpak_updates, held, self.system_config = result
         self.system_imported = imported["system"]
         self.home_imported = imported["home"]
         self.installed = {}
@@ -650,13 +726,17 @@ class Window(Adw.ApplicationWindow):
         for item in everything:
             if item.attr:
                 self.installed.setdefault(item.attr, []).append(item)
-        self.updates = updates.find_updates(everything, self.known.get, self.settings.flake, flatpak_updates)
+        self.updates = updates.find_updates(everything, self.known.get, self.settings.flake, flatpak_updates, held)
+        self.held = {
+            item.attr: self.known[item.attr].version for item in self.items["profile"]
+            if item.attr in self.known and updates.is_held(held, item, self.known[item.attr].version)
+        }
         self._fill_installed()
         self._refresh_result_states()
         self._update_banner()
         self._toast_installs()
         if self.detail_page is not None:
-            self.detail_page.update_state()
+            self.detail_page.installed_changed()
 
     def _fill_installed(self) -> None:
         for source, (group, rows, button, label, empty) in self.installed_groups.items():
@@ -664,7 +744,11 @@ class Window(Adw.ApplicationWindow):
                 group.remove(row)
             rows.clear()
             items = self.items.get(source, [])
-            group.set_visible(self.source_available(source) and (source != "flatpak" or bool(items)))
+            group.set_visible(self.source_available(source) and (source not in ("flatpak", "config") or bool(items)))
+            if source == "config":
+                button.set_visible(False)
+                self._fill_configured(group, rows, items)
+                continue
             if not items:
                 row = Adw.ActionRow(title=empty)
                 row.add_css_class("dim-label")
@@ -690,6 +774,29 @@ class Window(Adw.ApplicationWindow):
         page = self.stack.get_page(self.installed_view)
         page.set_needs_attention(total > 0)
         page.set_badge_number(total)
+
+    def _fill_configured(self, group: Adw.PreferencesGroup, rows: list[Gtk.Widget], items: list[InstalledPackage]) -> None:
+        """Desktop apps first. The many command-line tools every NixOS system has are folded away."""
+        def name(item: InstalledPackage) -> str:
+            return (self.known[item.attr].display_name if item.attr in self.known else item.name).lower()
+
+        apps, tools = [], []
+        for item in sorted(items, key=name):
+            pkg = self.known.get(item.attr)
+            is_app = bool(pkg and pkg.app_id) or any(inventory.is_desktop_app(p) for p in item.store_paths)
+            (apps if is_app else tools).append(item)
+        for item in apps:
+            rows.append(InstalledRow(item, self.known.get(item.attr), self))
+        if tools:
+            expander = Adw.ExpanderRow(
+                title=f"{len(tools)} command-line tool{'s' if len(tools) != 1 else ''} and other packages",
+                subtitle=", ".join(i.name for i in tools[:6]) + ("…" if len(tools) > 6 else ""), use_markup=False,
+            )
+            for item in tools:
+                expander.add_row(InstalledRow(item, self.known.get(item.attr), self))
+            rows.append(expander)
+        for row in rows:
+            group.add(row)
 
     def update_for(self, attr: str) -> tuple[str, str] | None:
         """(source, new version) if an installed copy of ``attr`` has an update."""
@@ -748,7 +855,8 @@ class Window(Adw.ApplicationWindow):
         targets = self.available_targets(pkg)
         return self.settings.install_target if self.settings.install_target in targets else targets[0]
 
-    def request_install(self, pkg: Package, target: str, flake: str | None = None) -> None:
+    def request_install(self, pkg: Package, target: str, flake: str | None = None,
+                        extra: ExtraConfig | None = None) -> None:
         if target == "flatpak" and not self.flatpak_available:
             self._explain_flatpak_setup(pkg)
             return
@@ -770,29 +878,63 @@ class Window(Adw.ApplicationWindow):
             )
 
         def then():
-            self._confirm_unfree(pkg, target, flake)
+            self._confirm_unfree(pkg, target, flake, extra)
 
-        if not warnings:
+        if not warnings and not self.settings.preview:
             then()
             return
-        dialog = Adw.AlertDialog(heading=f"Install {pkg.display_name}?", body="\n\n".join(warnings))
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("install", "Install Anyway")
-        dialog.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("cancel")
-        dialog.set_close_response("cancel")
-        dialog.connect("response", lambda _d, r: then() if r == "install" else None)
-        dialog.present(self)
 
-    def _confirm_unfree(self, pkg: Package, target: str, flake: str | None) -> None:
+        def work() -> preview.Preview:
+            if target == "flatpak":
+                return self.flatpak.preview(pkg.attr)
+            argv, env = preview.packages_command(self.profile, [(pkg.attr, flake)], pkg.unfree, pkg.insecure)
+            result = preview.dry_run(argv, env)
+            # System and Home Manager builds use their own nixpkgs, which can differ a little.
+            result.approximate = target in ("system", "home")
+            return result
+
+        where = {"system": "Installs system-wide, which needs your password.",
+                 "home": "Installs with Home Manager.",
+                 "flatpak": "Installs from Flathub, just for you."}.get(target, "Installs just for you.")
+        ChangeDialog(
+            f"Install {pkg.display_name}?", "\n\n".join(warnings or [where]),
+            "Install Anyway" if warnings else "Install", then,
+            work if self.settings.preview else None,
+            details=self._describe_extra(extra), details_title="Additional config", careful=bool(warnings),
+        ).present(self)
+
+    @staticmethod
+    def _describe_extra(extra: ExtraConfig | None) -> list[str]:
+        if extra is None:
+            return []
+        lines = [f"{path} = {'true' if value else 'false'}" for path, value in extra.options.items()]
+        return lines + [f"Adds {user} to the {group} group" for user, _, group in (m.partition(":") for m in extra.groups)]
+
+    def request_config(self, pkg: Package, extra: ExtraConfig) -> None:
+        """Change the additional config of a package that is already installed."""
+        lines = self._describe_extra(extra)
+        body = "This changes your NixOS configuration and rebuilds the system, which needs your password."
+        if not lines:
+            body = f"This removes the additional config for {pkg.display_name}. " + body
+        if not self.system_imported:
+            body += (f" Your configuration doesn’t import {self.system.managed_file.name} yet, so nothing changes "
+                     "until it does.")
+        ChangeDialog(
+            f"Apply config for {pkg.display_name}?", body, "Apply",
+            lambda: self._confirm_unfree(pkg, "system", None, extra, title=f"Apply config for {pkg.display_name}"),
+            details=lines, details_title="Additional config",
+        ).present(self)
+
+    def _confirm_unfree(self, pkg: Package, target: str, flake: str | None, extra: ExtraConfig | None = None,
+                        title: str = "") -> None:
         """NixOS and Home Manager refuse unfree packages unless allowed: offer to allow them."""
         names = unfree_names(pkg.pname)
         if not pkg.unfree or target not in ("system", "home") or not names:
-            self._enqueue_install(pkg, target, flake=flake)
+            self._enqueue_install(pkg, target, flake=flake, extra=extra, title=title)
             return
         config = self.backend_for(target).read_config()
         if config.allows_unfree(names[0]):
-            self._enqueue_install(pkg, target, flake=flake)
+            self._enqueue_install(pkg, target, flake=flake, extra=extra, title=title)
             return
         where = "NixOS" if target == "system" else "Home Manager"
         dialog = Adw.AlertDialog(
@@ -813,11 +955,11 @@ class Window(Adw.ApplicationWindow):
 
         def respond(_d, response):
             if response == "one":
-                self._enqueue_install(pkg, target, unfree=names)
+                self._enqueue_install(pkg, target, unfree=names, extra=extra, title=title)
             elif response == "all":
-                self._enqueue_install(pkg, target, allow_all_unfree=True)
+                self._enqueue_install(pkg, target, allow_all_unfree=True, extra=extra, title=title)
             elif response == "existing":
-                self._enqueue_install(pkg, target)
+                self._enqueue_install(pkg, target, extra=extra, title=title)
 
         dialog.connect("response", respond)
         dialog.present(self)
@@ -839,12 +981,15 @@ class Window(Adw.ApplicationWindow):
         dialog.present(self)
 
     def _enqueue_install(self, pkg: Package, target: str, flake: str | None = None,
-                         unfree: list[str] | tuple = (), allow_all_unfree: bool = False) -> None:
+                         unfree: list[str] | tuple = (), allow_all_unfree: bool = False,
+                         extra: ExtraConfig | None = None, title: str = "") -> None:
+        """Queue an install. ``title`` is set when it only changes the config of an installed package."""
         name = pkg.display_name
+        more = {"extra": extra} if target == "system" else {}
         if target in ("system", "home"):
             backend = self.backend_for(target)
             run = lambda on_line, on_progress: backend.install(  # noqa: E731
-                pkg.attr, on_line, on_progress, unfree=unfree, allow_all_unfree=allow_all_unfree)
+                pkg.attr, on_line, on_progress, unfree=unfree, allow_all_unfree=allow_all_unfree, **more)
             where = " system-wide" if target == "system" else " with Home Manager"
         elif target == "flatpak":
             run = lambda on_line, on_progress: self.flatpak.install(pkg.attr, on_line, on_progress)  # noqa: E731
@@ -855,10 +1000,15 @@ class Window(Adw.ApplicationWindow):
                 on_progress=on_progress, flake=flake,
             )
             where = ""
-        self.queue.add(Operation(title=f"Install {name}{where}", run=run, attr=pkg.attr, installs=True,
-                                 done_message=f"Installed {name}{where}",
-                                 failed_message=f"Couldn’t install {name}"))
-        self.toast(f"Installing {name}…")
+        if title:
+            self.queue.add(Operation(title=title, run=run, attr=pkg.attr, done_message=f"Applied config for {name}",
+                                     failed_message=f"Couldn’t apply config for {name}"))
+            self.toast("Applying config…")
+        else:
+            self.queue.add(Operation(title=f"Install {name}{where}", run=run, attr=pkg.attr, installs=True,
+                                     done_message=f"Installed {name}{where}",
+                                     failed_message=f"Couldn’t install {name}"))
+            self.toast(f"Installing {name}…")
         self._refresh_result_states()
         if self.detail_page is not None:
             self.detail_page.update_state()
@@ -953,17 +1103,98 @@ class Window(Adw.ApplicationWindow):
         if item.source in ("system", "home"):
             self.upgrade(item.source)
             return
+        name = self._name_of(item)
+        if item.source == "flatpak":
+            operation = Operation(
+                title=f"Update {name}",
+                run=lambda on_line, on_progress: self.flatpak.upgrade(item.name, on_line, on_progress),
+                attr=item.attr, done_message=f"Updated {name}", failed_message=f"Couldn’t update {name}",
+            )
+        else:
+            operation = self._profile_update(f"Update {name}", [item], item.name, item.attr, f"Updated {name}",
+                                             f"Couldn’t update {name}")
+        self._confirm_update(f"Update {name}?", item.source, [item], operation)
+
+    def _name_of(self, item: InstalledPackage) -> str:
         pkg = self.known.get(item.attr)
-        name = pkg.display_name if pkg else (item.attr or item.name)
-        backend = self.backend_for(item.source)
-        self.queue.add(Operation(
-            title=f"Update {name}",
-            run=lambda on_line, on_progress: backend.upgrade(item.name, on_line, on_progress),
-            attr=item.attr, done_message=f"Updated {name}", failed_message=f"Couldn’t update {name}",
-        ))
-        self._refresh_result_states()
-        if self.detail_page is not None:
-            self.detail_page.update_state()
+        return pkg.display_name if pkg else (item.attr or item.name)
+
+    def _allowances(self, items: list[InstalledPackage]) -> tuple[bool, bool]:
+        """Whether updating ``items`` has to allow unfree and insecure packages, as installing them did."""
+        pkgs = [self.known.get(i.attr) for i in items]
+        return any(p is None or p.unfree for p in pkgs), any(p is not None and p.insecure for p in pkgs)
+
+    def _profile_update(self, title: str, items: list[InstalledPackage], name: str | None, attr: str,
+                        done_message: str, failed_message: str) -> Operation:
+        """Update packages in the user's profile, then check that they really changed."""
+        unfree, insecure = self._allowances(items)
+        tried = {i.attr: (i.version, self.updates[i.source, i.attr]) for i in items if (i.source, i.attr) in self.updates}
+        names = {i.attr: self._name_of(i) for i in items}
+        unchanged: list[str] = []
+
+        def run(on_line, on_progress):
+            code = self.profile.upgrade(name, on_line, on_progress, allow_unfree=unfree, allow_insecure=insecure)
+            if code == 0 and tried:
+                after = self.profile.list_installed()
+                if after:
+                    unchanged.extend(updates.hold(tried, after))
+            return code
+
+        def finished(op: Operation) -> None:
+            if op.status == "done" and unchanged:
+                op.done_message = updates.unchanged_message([names[a] for a in unchanged], len(tried), self.system_available)
+
+        return Operation(title=title, run=run, attr=attr, on_done=finished, done_message=done_message,
+                         failed_message=failed_message)
+
+    def _confirm_update(self, heading: str, source: str, items: list[InstalledPackage], operation: Operation) -> None:
+        """Show what an update will change, then queue it."""
+        def then() -> None:
+            self.queue.add(operation)
+            self.toast("Updating…")
+            self._refresh_result_states()
+            if self.detail_page is not None:
+                self.detail_page.update_state()
+
+        insecure = [self._name_of(i) for i in items if i.source == "profile" and i.attr in self.known
+                    and self.known[i.attr].insecure]
+        if not self.settings.preview and not insecure:
+            then()
+            return
+        changes = [f"{self._name_of(i)} {i.version} → {self.updates[i.source, i.attr]}".replace("  ", " ")
+                   for i in items if (i.source, i.attr) in self.updates]
+        body = {
+            "system": "Updates everything in NixOS, including the packages in your own configuration, "
+                      "and needs your password.",
+            "home": "Updates your Home Manager packages and runs home-manager switch.",
+        }.get(source, "Your current versions are kept in History, so you can go back." if source == "profile" else "")
+        if insecure:
+            body = f"{', '.join(insecure)} has known security vulnerabilities. {body}"
+        ChangeDialog(heading, body, "Update", then, self._update_preview(source, items) if self.settings.preview else None,
+                     details=changes, details_title=f"{len(changes)} update{'s' if len(changes) != 1 else ''} available",
+                     careful=bool(insecure)).present(self)
+
+    def _update_preview(self, source: str, items: list[InstalledPackage]) -> Callable[[], preview.Preview] | None:
+        if source == "profile":
+            wanted = [(i.attr, i.origin or None) for i in items if i.attr and (i.source, i.attr) in self.updates]
+            if not wanted:
+                return None
+            unfree, insecure = self._allowances(items)
+            argv, env = preview.packages_command(self.profile, wanted, unfree, insecure, refresh=True)
+            return lambda: preview.dry_run(argv, env)
+        if source == "system":
+            channel = normalize_channel(self.settings.channel) or detect_channel()
+
+            def work():
+                result = preview.dry_run(
+                    preview.system_update_command(self.system.config_dir, self.settings.flake_host, channel))
+                result.changes = preview.version_changes(
+                    result.fetched + result.built, preview.closure("/run/current-system"))
+                result.approximate = not self.system.uses_flake
+                return result
+
+            return work
+        return None  # Home Manager and Flatpak can't say beforehand
 
     def upgrade(self, target: str) -> None:
         titles = {
@@ -973,9 +1204,17 @@ class Window(Adw.ApplicationWindow):
             "profile": ("Update your packages", "Your packages are up to date", "Couldn’t update your packages"),
         }
         title, done, failed = titles[target]
-        self.queue.add(Operation(title=title, run=self.backend_for(target).upgrade_all,
-                                 done_message=done, failed_message=failed))
-        self.toast("Updating…")
+        items = self.items[target]
+        if target == "profile":
+            operation = self._profile_update(title, items, None, "", done, failed)
+        else:
+            def finished(op: Operation) -> None:
+                if op.status == "done" and target == "system":
+                    updates.release_all()  # a newer nixpkgs may have the updates that were held back
+
+            operation = Operation(title=title, run=self.backend_for(target).upgrade_all, on_done=finished,
+                                  done_message=done, failed_message=failed)
+        self._confirm_update(f"{title}?", target, items, operation)
 
     def _on_queue_changed(self, queue) -> None:
         busy = queue.busy
@@ -987,6 +1226,8 @@ class Window(Adw.ApplicationWindow):
         running = next((o for o in self.queue.operations if o.status == "running"), None)
         if running is None:
             self.activity_label.set_label("Activity")
+        elif running.token.cancelled:
+            self.activity_label.set_label("Cancelling…")
         elif running.progress is not None:
             self.activity_label.set_label(f"{running.title}… {int(running.progress * 100)}%")
         else:
@@ -1003,6 +1244,8 @@ class Window(Adw.ApplicationWindow):
             self.just_installed[op.attr] = op  # toasted with an Open button once the list reloads
         elif op.status == "done":
             self.toast(op.done_message or f"{op.title}: done")
+        elif op.status == "cancelled":
+            self.toast(f"Cancelled: {op.title}")
         else:
             message = op.failed_message or f"{op.title}: failed"
             toast = Adw.Toast(title=GLib.markup_escape_text(message), button_label="Show details", timeout=10)
@@ -1092,7 +1335,7 @@ class FeaturedCard(Gtk.FlowBoxChild):
 
 
 class PackageRow(Adw.ActionRow):
-    def __init__(self, pkg: Package, state: str):
+    def __init__(self, pkg: Package, state: str, rating=None):
         super().__init__(activatable=True, use_markup=False)
         self.package = pkg
         self.set_title(pkg.display_name)
@@ -1110,6 +1353,12 @@ class PackageRow(Adw.ActionRow):
         version.add_css_class("dim-label")
         version.add_css_class("numeric")
         self.add_suffix(self.badge)
+        if rating is not None:
+            stars = Gtk.Label(label=f"★ {rating.average:.1f}", valign=Gtk.Align.CENTER,
+                              tooltip_text=f"{sum(rating.stars):,} ratings")
+            stars.add_css_class("rating-stars")
+            stars.add_css_class("caption")
+            self.add_suffix(stars)
         self.add_suffix(version)
         self.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
         self.set_state(state)
@@ -1152,6 +1401,8 @@ class InstalledRow(Adw.ActionRow):
             parts.append(f"{item.version} → {update} available")
         elif item.version:
             parts.append(item.version)
+        if item.source == "profile" and item.attr in window.held:
+            parts.append(f"{window.held[item.attr]} needs a system update first")
         if pkg and pkg.summary:
             parts.append(pkg.summary)
         elif item.attr and item.attr != item.name:
@@ -1175,7 +1426,8 @@ class InstalledRow(Adw.ActionRow):
             self.add_suffix(open_button)
         remove.update_property([Gtk.AccessibleProperty.LABEL], [f"Remove {self.get_title()}"])
         remove.connect("clicked", lambda *_: window.confirm_remove(item, self.get_title()))
-        self.add_suffix(remove)
+        if item.source != "config":  # the app can't edit the user's own configuration
+            self.add_suffix(remove)
         if pkg is not None:
             self.set_activatable(True)
             self.connect("activated", lambda *_: window.show_details(pkg))
@@ -1229,21 +1481,50 @@ class Screenshots(Gtk.Box):
 
 
 class CategoryPage(Adw.NavigationPage):
-    """All known desktop apps in one category."""
+    """The desktop apps in one category, best rated first."""
 
-    def __init__(self, label: str, packages: list[Package], window: Window):
+    MAX_ROWS = 500
+
+    def __init__(self, label: str, packages: list[Package], ratings: dict, window: Window):
         super().__init__(title=label, tag="category")
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.list.add_css_class("boxed-list")
         self.list.connect("row-activated", lambda _l, row: window.show_details(row.package))
+        # Every row costs time to build, so a big category shows only its best rated apps.
+        total = len(packages)
+        if total > self.MAX_ROWS:
+            def score(pkg):
+                return -ratings[pkg.attr].score if pkg.attr in ratings else 0
+
+            best = {p.attr for p in sorted(packages, key=score)[:self.MAX_ROWS]}
+            packages = [p for p in packages if p.attr in best]
+        alphabetical = {pkg.attr: i for i, pkg in enumerate(packages)}
         for pkg in packages:
-            self.list.append(PackageRow(pkg, window.install_state(pkg.attr)))
-        caption = Gtk.Label(label=f"{len(packages)} apps", xalign=0)
+            self.list.append(PackageRow(pkg, window.install_state(pkg.attr), ratings.get(pkg.attr)))
+        caption = Gtk.Label(label=(
+            f"The {len(packages)} best rated of {total:,} apps" if total > len(packages) else f"{total} apps"
+        ), xalign=0, hexpand=True, wrap=True)
         caption.add_css_class("dim-label")
+        self.sort = Gtk.DropDown.new_from_strings(["Best rated", "A to Z"])
+        self.sort.update_property([Gtk.AccessibleProperty.LABEL], ["Sort by"])
+
+        def order(a: PackageRow, b: PackageRow) -> int:
+            def key(row):
+                rating = ratings.get(row.package.attr) if self.sort.get_selected() == 0 else None
+                return (-rating.score if rating else 0, alphabetical[row.package.attr])
+
+            return (key(a) > key(b)) - (key(a) < key(b))
+
+        self.list.set_sort_func(order)
+        self.sort.connect("notify::selected", lambda *_: self.list.invalidate_sort())
+        top = Gtk.Box(spacing=12)
+        top.append(caption)
+        if ratings:
+            top.append(self.sort)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for side in ("top", "bottom", "start", "end"):
             getattr(box, f"set_margin_{side}")(12)
-        box.append(caption)
+        box.append(top)
         box.append(self.list)
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(Adw.HeaderBar())
@@ -1259,6 +1540,7 @@ class DetailPage(Adw.NavigationPage):
         super().__init__(title=pkg.display_name, tag=f"details:{pkg.attr}")
         self.package = pkg
         self.window = window
+        self._following = False
 
         icon = package_icon(pkg, pkg.attr, 96)
         icon.set_valign(Gtk.Align.START)
@@ -1314,6 +1596,9 @@ class DetailPage(Adw.NavigationPage):
         self.where_label.add_css_class("dim-label")
         self.progress_button = Gtk.Button(label="Show progress", valign=Gtk.Align.CENTER, action_name="win.activity")
         self.progress_button.add_css_class("flat")
+        self.cancel_button = Gtk.Button(label="Cancel", valign=Gtk.Align.CENTER, visible=False)
+        self.cancel_button.add_css_class("flat")
+        self.cancel_button.connect("clicked", self._on_cancel)
         self.open_button = Gtk.Button(label="Open", valign=Gtk.Align.CENTER, visible=False)
         self.open_button.add_css_class("pill")
         self.open_button.add_css_class("suggested-action")
@@ -1328,6 +1613,7 @@ class DetailPage(Adw.NavigationPage):
         controls.append(self.try_button)
         controls.append(self.options_button)
         controls.append(self.progress_button)
+        controls.append(self.cancel_button)
 
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
         text.append(name)
@@ -1372,6 +1658,15 @@ class DetailPage(Adw.NavigationPage):
         for side in ("top", "bottom", "start", "end"):
             getattr(content, f"set_margin_{side}")(24)
         content.append(top)
+
+        self.extra: AdditionalConfigGroup | None = None
+        self.extra_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
+        self.offered = None
+        if window.system_available:
+            with window.catalog_lock:
+                self.offered = window.catalog.additional_config(pkg)
+        content.append(self.extra_box)
+        self._show_extra()
 
         if pkg.screenshots:
             content.append(Screenshots(pkg.screenshots))
@@ -1468,7 +1763,65 @@ class DetailPage(Adw.NavigationPage):
             return None
         return self.sources[self.source.get_selected()][1]
 
+    # -- additional config ----------------------------------------------------------
+
+    def _saved_extra(self) -> ExtraConfig | None:
+        """The additional config the app has already written for this package."""
+        config, attr = self.window.system_config, self.package.attr
+        if attr not in config.options and attr not in config.groups:
+            return None
+        return ExtraConfig(config.options.get(attr, {}), config.groups.get(attr, []))
+
+    def _show_extra(self) -> None:
+        """(Re)build "Include additional config" from what is saved now."""
+        if self.offered is None:
+            return
+        saved = self._saved_extra()
+        # Switched on to begin with where it is what most people want: installing a program
+        # system-wide. Services wait to be asked for, since they start running straight away.
+        wanted = (not self.window.installed.get(self.package.attr) and self._selected_target() == "system"
+                  and self.offered.module.path.startswith("programs."))
+        clear_box(self.extra_box)
+        self.extra = AdditionalConfigGroup(self.offered, self.window, saved, saved is not None or wanted,
+                                           self._on_extra_changed, self._on_extra_save)
+        self.extra_box.append(self.extra)
+        self.extra_box.set_visible(True)
+
+    def installed_changed(self) -> None:
+        """Something was installed, removed or changed. Follow the saved config, keeping unsaved edits."""
+        saved = self._saved_extra()
+        if self.extra is not None and saved != self.extra.saved and not (self.extra.saved is None and saved is None):
+            self._show_extra()
+        self.update_state()
+
+    def _on_extra_changed(self) -> None:
+        # The config is part of NixOS, so the package has to be installed system-wide with it.
+        if self.extra is not None and self.extra.active and "system" in self.targets:
+            self._select_target("system")
+        self.update_state()
+
+    def _select_target(self, target: str) -> None:
+        """Choose where to install this package without changing the default for others."""
+        if self._selected_target() != target:
+            self._following = True
+            self.target.set_selected(self.targets.index(target))
+            self._following = False
+
+    def _on_extra_save(self) -> None:
+        if self.extra is not None:
+            self.window.request_config(self.package, self.extra.value())
+
+    def _on_cancel(self, *_):
+        op = self.window.queue.progress_for(self.package.attr)
+        if op is not None:
+            self.window.queue.cancel(op)
+            self.update_state()
+
     def _on_target_changed(self, *_):
+        if self._following:
+            return
+        if self.extra is not None and self.extra.active and self._selected_target() != "system":
+            self.extra.set_active(False)
         if self._selected_target() != "flatpak":
             self.window.set_install_target(self._selected_target())
         self.update_state()
@@ -1509,6 +1862,13 @@ class DetailPage(Adw.NavigationPage):
         self.action_button.remove_css_class("destructive-action")
         self.action_button.set_sensitive(not working)
         self.progress_button.set_visible(busy)
+        self.cancel_button.set_visible(busy)
+        self.cancel_button.set_sensitive(op is not None and not op.token.cancelled)
+        removable = [i for i in installed if i.source != "config"]
+        self.action_button.set_visible(working or bool(removable) or not installed)
+        if self.extra is not None:
+            self.extra.set_sensitive(not working)
+            self.extra.save_button.set_visible(bool(installed) and not working and self.extra.differs_from_saved())
         self.open_button.set_visible(not working and window.find_app(self.package) is not None)
         update = None if working else window.update_for(attr)
         self.update_button.set_visible(update is not None)
@@ -1534,8 +1894,11 @@ class DetailPage(Adw.NavigationPage):
             # Not red: when installed, Open or Update is the thing to do, and removing asks first anyway.
             self.action_button.set_label("Remove")
             places = sorted({SOURCE_LABELS[i.source].replace("Installed ", "").replace("Flatpak apps", "as a Flatpak")
-                             for i in installed})
-            self.where_label.set_label("Installed " + " and ".join(places) + ".")
+                             .replace("In your own", "by your own") for i in installed})
+            note = "" if removable else " To remove it, edit that configuration."
+            if attr in window.held:
+                note += f" Version {window.held[attr]} needs a system update first."
+            self.where_label.set_label("Installed " + " and ".join(places) + "." + note)
         else:
             self.action_button.set_label("Install")
             self.action_button.add_css_class("suggested-action")
@@ -1546,6 +1909,9 @@ class DetailPage(Adw.NavigationPage):
                     "Installs it from Flathub for your user. No password needed."
                     if window.flatpak_available else "Needs Flatpak, which isn’t set up yet. Install shows how."
                 )
+            elif target == "system" and self.extra is not None and self.extra.active:
+                self.where_label.set_label("Installs system-wide with the additional config below, and rebuilds. "
+                                           "Needs your password.")
             elif target == "system":
                 self.where_label.set_label("Installs system-wide: adds it to your NixOS configuration and rebuilds. "
                                            "Needs your password.")
@@ -1582,12 +1948,14 @@ class DetailPage(Adw.NavigationPage):
             app.launch([], self.get_display().get_app_launch_context())
 
     def _on_action(self, *_):
-        installed = self.window.installed.get(self.package.attr, [])
+        installed = [i for i in self.window.installed.get(self.package.attr, []) if i.source != "config"]
         if installed:
             # Remove from the profile first if it is in both places; the next click removes the other.
             self.window.confirm_remove(sorted(installed, key=lambda i: i.source)[0], self.package.display_name)
         else:
-            self.window.request_install(self.package, self._selected_target(), self.selected_flake())
+            target = self._selected_target()
+            extra = self.extra.value() if self.extra is not None and self.extra.active and target == "system" else None
+            self.window.request_install(self.package, target, self.selected_flake(), extra)
 
 
 class ActivityDialog(Adw.Dialog):
@@ -1599,8 +1967,12 @@ class ActivityDialog(Adw.Dialog):
         for side in ("top", "bottom", "left", "right"):
             getattr(view, f"set_{side}_margin")(12)
         self.scroller = Gtk.ScrolledWindow(child=view, vexpand=True)
+        header = Adw.HeaderBar()
+        self.cancel_button = Gtk.Button(label="Cancel", tooltip_text="Stop what is running now")
+        self.cancel_button.connect("clicked", self._on_cancel)
+        header.pack_start(self.cancel_button)
         toolbar = Adw.ToolbarView()
-        toolbar.add_top_bar(Adw.HeaderBar())
+        toolbar.add_top_bar(header)
         toolbar.set_content(self.scroller)
         if not queue.operations:
             self._append("Nothing has run yet. Installs, removals and updates will show their output here.")
@@ -1612,13 +1984,16 @@ class ActivityDialog(Adw.Dialog):
                 self._append(line)
         self._line_handler = queue.connect("line", self._on_line)
         self._finish_handler = queue.connect("finished", self._on_finished)
+        self._change_handler = queue.connect("changed", lambda *_: self._update_cancel())
+        self._update_cancel()
         self._last_op = queue.operations[-1] if queue.operations else None
         self.connect("closed", self._on_closed)
         GLib.idle_add(self._scroll_to_end)
 
     @staticmethod
     def _heading(op: Operation) -> str:
-        status = {"queued": "waiting", "running": "running", "done": "done", "failed": "failed"}[op.status]
+        status = {"queued": "waiting", "running": "running", "done": "done", "failed": "failed",
+                  "cancelled": "cancelled"}[op.status]
         return f"\n── {op.title} ({status}) ──"
 
     def _append(self, text: str) -> None:
@@ -1637,12 +2012,26 @@ class ActivityDialog(Adw.Dialog):
         GLib.idle_add(self._scroll_to_end)
 
     def _on_finished(self, _queue, op) -> None:
-        self._append(f"── {op.title}: {'done' if op.status == 'done' else 'failed'} ──")
+        self._append(f"── {op.title}: {op.status} ──")
         GLib.idle_add(self._scroll_to_end)
+
+    def _running(self) -> Operation | None:
+        return next((op for op in self.queue.operations if op.status == "running"), None)
+
+    def _update_cancel(self) -> None:
+        op = self._running()
+        self.cancel_button.set_visible(op is not None)
+        self.cancel_button.set_sensitive(op is not None and not op.token.cancelled)
+
+    def _on_cancel(self, *_) -> None:
+        op = self._running()
+        if op is not None:
+            self.queue.cancel(op)
 
     def _on_closed(self, *_):
         self.queue.disconnect(self._line_handler)
         self.queue.disconnect(self._finish_handler)
+        self.queue.disconnect(self._change_handler)
 
 
 class PreferencesDialog(Adw.PreferencesDialog):
@@ -1676,6 +2065,13 @@ class PreferencesDialog(Adw.PreferencesDialog):
         )
         flathub.connect("notify::active", self._on_flathub_toggled)
         installing.add(flathub)
+        preview_row = Adw.SwitchRow(
+            title="Preview changes",
+            subtitle="Show the download size and what will change before installing or updating",
+            active=window.settings.preview,
+        )
+        preview_row.connect("notify::active", self._on_switch, "preview")
+        installing.add(preview_row)
         page.add(installing)
 
         if window.system_available:
@@ -1741,6 +2137,13 @@ class PreferencesDialog(Adw.PreferencesDialog):
         channel = Adw.EntryRow(title="Channel", text=window.settings.channel, show_apply_button=True)
         channel.connect("apply", self._on_channel_apply)
         catalog.add(channel)
+        auto = Adw.SwitchRow(
+            title="Refresh automatically",
+            subtitle="Once a day, in the background, but not on a metered connection",
+            active=window.settings.auto_refresh,
+        )
+        auto.connect("notify::active", self._on_switch, "auto_refresh")
+        catalog.add(auto)
         refresh = Adw.ButtonRow(title="Refresh package list")
         refresh.connect("activated", lambda *_: (self.close(), window.refresh_catalog()))
         catalog.add(refresh)
@@ -1763,6 +2166,10 @@ class PreferencesDialog(Adw.PreferencesDialog):
         value = row.get_text().strip() or "nixpkgs"
         self.window.settings.flake = value
         self.window.profile.flake = value
+        self._saved()
+
+    def _on_switch(self, row, _pspec, name: str) -> None:
+        setattr(self.window.settings, name, row.get_active())
         self._saved()
 
     def _on_flathub_toggled(self, row, _pspec) -> None:

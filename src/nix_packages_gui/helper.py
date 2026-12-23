@@ -2,9 +2,11 @@
 
 Commands:
 
-``apply [--config-dir DIR] [--flake-host HOST] [--unfree NAME]... [--allow-all-unfree] -- ATTR...``
+``apply [--config-dir DIR] [--flake-host HOST] [--unfree NAME]... [--allow-all-unfree]
+[--option ATTR:PATH=true|false]... [--group ATTR:USER:GROUP]... -- ATTR...``
     Rewrite ``DIR/nix-packages-gui.nix`` (``/etc/nixos`` by default) so it
-    lists the given packages and allowed unfree packages, then rebuild. A
+    lists the given packages, allowed unfree packages and additional NixOS
+    options chosen for a package, then rebuild. A
     configuration folder with a ``flake.nix`` is rebuilt with
     ``nixos-rebuild switch --flake DIR#HOST``. If the rebuild fails the
     previous file is put back, so a bad package never leaves the
@@ -21,6 +23,10 @@ Commands:
 
 Every argument is checked against a strict pattern before it is used, so the
 caller cannot inject Nix code or extra command-line options.
+
+The app can't signal a root process, so to cancel it writes "cancel" to our
+standard input. That stops a download or build, but not a system that is
+already being switched to: stopping halfway would leave it half configured.
 """
 
 from __future__ import annotations
@@ -29,18 +35,23 @@ import argparse
 import os
 import pwd
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from .backends import (
     FLAKE_HOST_RE,
     MANAGED_FILE,
     UNFREE_NAME_RE,
+    check_membership,
+    check_option,
     git_track,
     is_valid_attr,
+    parse_config,
     render_module,
 )
 
@@ -65,9 +76,69 @@ def _rebuild(*args: str) -> list[str]:
     return argv
 
 
+CANCELLED = 130
+_cancel = threading.Event()
+_child_lock = threading.Lock()
+_child: subprocess.Popen | None = None
+
+
+def _command_lines(group: int) -> list[str]:
+    """Command lines of every process in a process group."""
+    result = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if os.getpgid(int(entry.name)) == group:
+                result.append((entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace"))
+        except OSError:
+            continue  # it has finished
+    return result
+
+
+def _is_switching(command_lines: list[str]) -> bool:
+    """Whether the new system is being activated. nixos-rebuild does that directly or through systemd-run."""
+    return any("switch-to-configuration" in line for line in command_lines)
+
+
+def request_cancel() -> bool:
+    """Stop the running command, unless the system is already switching. Returns whether it will stop."""
+    with _child_lock:
+        child = _child
+        if child is not None and child.poll() is None:
+            if _is_switching(_command_lines(child.pid)):
+                print("It’s too late to cancel: the system is already switching.", flush=True)
+                return False
+            print("Cancelling…", flush=True)
+            _cancel.set()
+            os.killpg(child.pid, signal.SIGINT)
+            return True
+    _cancel.set()
+    return True
+
+
+def _watch_stdin() -> None:
+    # Only the word "cancel" counts. End of file just means that the app closed, and
+    # a rebuild that has started should then finish.
+    try:
+        for line in sys.stdin:
+            if line.strip() == "cancel":
+                request_cancel()
+    except (OSError, ValueError):
+        pass  # nobody is there to cancel
+
+
 def _run(argv: list[str]) -> int:
-    print("$ " + " ".join(argv), flush=True)
-    return subprocess.call(argv, stdin=subprocess.DEVNULL)
+    global _child
+    with _child_lock:
+        if _cancel.is_set():
+            return CANCELLED
+        print("$ " + " ".join(argv), flush=True)
+        _child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, process_group=0)
+    code = _child.wait()
+    with _child_lock:
+        _child = None
+    return code
 
 
 def _write_atomic(path: Path, text: str, owner: tuple[int, int] | None = None) -> None:
@@ -148,6 +219,8 @@ def apply(
     unfree: list[str] | None = None,
     allow_all_unfree: bool = False,
     flake_host: str = "",
+    options: dict[str, dict[str, bool]] | None = None,
+    groups: dict[str, list[str]] | None = None,
 ) -> int:
     unfree = unfree or []
     bad = [a for a in attrs if not is_valid_attr(a)] + [n for n in unfree if not UNFREE_NAME_RE.match(n)]
@@ -166,10 +239,10 @@ def apply(
         owner = (st.st_uid, st.st_gid) if st.st_uid != os.geteuid() else None
     except FileNotFoundError:
         owner = None
-    new_text = render_module(attrs, unfree, allow_all_unfree)
+    new_text = render_module(attrs, unfree, allow_all_unfree, options=options, groups=groups)
     config_dir.mkdir(parents=True, exist_ok=True)
     _write_atomic(managed_file, new_text, owner)
-    print(f"Wrote {managed_file} with {len(set(attrs))} package(s).", flush=True)
+    print(f"Wrote {managed_file} with {len({*attrs, *(options or {}), *(groups or {})})} package(s).", flush=True)
 
     # Flakes only see files that git knows about. In a user's own checkout, run git
     # as that user: git refuses to work in other users' repositories as root.
@@ -185,7 +258,8 @@ def apply(
 
     code = _run(rebuild or rebuild_command(config_dir, flake_host))
     if code != 0:
-        print("The rebuild failed, so the previous package list has been restored.", flush=True)
+        what = "was cancelled" if _cancel.is_set() else "failed"
+        print(f"The rebuild {what}, so the previous package list has been restored.", flush=True)
         if previous is None:
             managed_file.unlink(missing_ok=True)
         else:
@@ -195,10 +269,19 @@ def apply(
 
 def upgrade(config_dir: Path = MANAGED_FILE.parent, flake_host: str = "") -> int:
     if _uses_flake(config_dir):
+        lock = config_dir / "flake.lock"
+        try:
+            previous = _read_existing(lock)
+        except OSError:
+            previous = None  # a symlink or something else we shouldn't rewrite
         code = _run(["nix", "--extra-experimental-features", "nix-command flakes", "flake", "update", "--flake", str(config_dir)])
-        if code != 0:
-            return code
-        return _run(rebuild_command(config_dir, flake_host))
+        if code == 0:
+            code = _run(rebuild_command(config_dir, flake_host))
+        if code != 0 and previous is not None and _read_existing(lock) != previous:
+            st = os.stat(lock)
+            _write_atomic(lock, previous, (st.st_uid, st.st_gid))
+            print("The update didn’t finish, so flake.lock has been put back as it was.", flush=True)
+        return code
     return _run(rebuild_command(config_dir, flake_host, upgrade=True))
 
 
@@ -221,6 +304,41 @@ def collect_garbage(days: int, profile: Path = SYSTEM_PROFILE) -> int:
     return _run([str(profile / "bin" / "switch-to-configuration"), "boot"])
 
 
+def parse_extra(options: list[str], groups: list[str]) -> tuple[dict[str, dict[str, bool]], dict[str, list[str]]]:
+    """Decode and check ``--option ATTR:PATH=true`` and ``--group ATTR:USER:GROUP``."""
+    parsed: dict[str, dict[str, bool]] = {}
+    memberships: dict[str, list[str]] = {}
+    for text in options:
+        attr, _, setting = text.partition(":")
+        path, _, value = setting.partition("=")
+        if not is_valid_attr(attr) or value not in ("true", "false"):
+            raise ValueError(f"Not a valid option: {text!r}")
+        parsed.setdefault(attr, {})[check_option(path)] = value == "true"
+    for text in groups:
+        attr, _, member = text.partition(":")
+        if not is_valid_attr(attr):
+            raise ValueError(f"Not a valid group membership: {text!r}")
+        check_membership(member)
+        memberships.setdefault(attr, []).append(member)
+    return parsed, memberships
+
+
+def check_members(groups: dict[str, list[str]], managed_file: Path, caller_uid: int | None) -> None:
+    """People can only add themselves to a group. Memberships already in the file may stay."""
+    try:
+        existing = parse_config(_read_existing(managed_file) or "")
+    except OSError:
+        existing = parse_config("")
+    kept = {m for members in existing.groups.values() for m in members}
+    try:
+        caller = pwd.getpwuid(caller_uid).pw_name if caller_uid is not None else ""
+    except KeyError:
+        caller = ""
+    for member in {m for members in groups.values() for m in members} - kept:
+        if check_membership(member)[0] != caller:
+            raise ValueError(f"You can only add yourself to a group, not {member!r}")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nix-packages-gui-helper")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -231,6 +349,8 @@ def _parser() -> argparse.ArgumentParser:
         if name == "apply":
             p.add_argument("--unfree", action="append", default=[])
             p.add_argument("--allow-all-unfree", action="store_true")
+            p.add_argument("--option", action="append", default=[])
+            p.add_argument("--group", action="append", default=[])
             p.add_argument("attrs", nargs="*")
     p = sub.add_parser("rollback")
     p.add_argument("generation", type=int)
@@ -249,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         args = _parser().parse_args(argv)
     except SystemExit as exit_:
         return int(exit_.code or 2)
+    threading.Thread(target=_watch_stdin, daemon=True).start()
     try:
         if args.command in ("apply", "upgrade"):
             if args.flake_host and not FLAKE_HOST_RE.match(args.flake_host):
@@ -256,9 +377,12 @@ def main(argv: list[str] | None = None) -> int:
             config_dir = check_config_dir(args.config_dir, _caller_uid())
             if args.command == "upgrade":
                 return upgrade(config_dir, args.flake_host)
+            options, groups = parse_extra(args.option, args.group)
+            managed_file = config_dir / MANAGED_FILE.name
+            check_members(groups, managed_file, _caller_uid())
             return apply(
-                args.attrs, managed_file=config_dir / MANAGED_FILE.name, unfree=args.unfree,
-                allow_all_unfree=args.allow_all_unfree, flake_host=args.flake_host,
+                args.attrs, managed_file=managed_file, unfree=args.unfree,
+                allow_all_unfree=args.allow_all_unfree, flake_host=args.flake_host, options=options, groups=groups,
             )
         if args.command == "rollback":
             if args.generation < 1:

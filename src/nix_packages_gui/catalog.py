@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
 CHANNEL_URL = "https://channels.nixos.org/{channel}/packages.json.br"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 NIXOS_PLATFORMS = ("x86_64-linux", "aarch64-linux", "i686-linux", "riscv64-linux", "armv7l-linux")
 
@@ -274,6 +274,10 @@ class _BrotliStream(io.RawIOBase):
         return n
 
 
+def open_brotli(raw) -> io.BufferedReader:
+    return io.BufferedReader(_BrotliStream(raw), 1 << 20)
+
+
 def iter_packages_json(stream) -> Iterator[Package]:
     """Yield packages from an uncompressed packages.json stream without loading it all."""
     import ijson
@@ -372,14 +376,19 @@ class Catalog:
             CREATE TABLE app_match (attr TEXT PRIMARY KEY, app_id TEXT);
             CREATE INDEX app_match_app ON app_match (app_id);
             CREATE TABLE ratings (key TEXT PRIMARY KEY, stars TEXT, total INTEGER);
+            CREATE TABLE option_modules (path TEXT PRIMARY KEY, attr TEXT);
+            CREATE TABLE options (path TEXT PRIMARY KEY, value INTEGER, description TEXT);
             """
         )
         db.executescript(_ENTRIES_VIEW)
 
     def build(self, packages: Iterable[Package], channel: str = "", progress: ProgressCallback | None = None) -> int:
         """Replace the database with the given packages. Returns how many were stored."""
-        tmp = self.path.with_suffix(".tmp")
-        tmp.unlink(missing_ok=True)
+        # The daily check runs as another process, so two refreshes can overlap: one file each.
+        tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
+        for stale in self.path.parent.glob(f"{self.path.stem}*.tmp"):
+            if stale == tmp or time.time() - stale.stat().st_mtime > 3600:
+                stale.unlink(missing_ok=True)
         db = sqlite3.connect(tmp)
         self._create_schema(db)
         n = 0
@@ -437,11 +446,63 @@ class Catalog:
             tmp.seek(0)
             if progress:
                 progress("Indexing packages", None)
-            stream = io.BufferedReader(_BrotliStream(tmp), 1 << 20)
-            count = self.build(iter_packages_json(stream), channel=channel, progress=progress)
+            count = self.build(iter_packages_json(open_brotli(tmp)), channel=channel, progress=progress)
         self.refresh_apps(progress)
         self.refresh_ratings(progress)
+        self.refresh_options(channel, progress)
         return count
+
+    def refresh_options(self, channel: str, progress: ProgressCallback | None = None) -> int:
+        """Download the NixOS options for ``channel``. Failure only costs "Include additional config"."""
+        from . import options
+
+        if not channel.startswith("nixos-"):
+            return 0  # nixpkgs channels have no options, and there is no NixOS to set them on
+        if progress:
+            progress("Getting NixOS options", None)
+        try:
+            modules, found = options.download(channel)
+        except Exception as err:  # network or JSON trouble: keep going without
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO info VALUES ('options_error', ?)", (str(err),))
+            return 0
+        return self.set_options(modules, found)
+
+    def set_options(self, modules, found) -> int:
+        with self.db:
+            self.db.execute("DELETE FROM option_modules")
+            self.db.execute("DELETE FROM options")
+            self.db.executemany("INSERT INTO option_modules VALUES (?, ?)", [(m.path, m.attr) for m in modules])
+            self.db.executemany("INSERT OR REPLACE INTO options VALUES (?, ?, ?)",
+                                [(o.path, int(o.default), o.description) for o in found])
+        return len(modules)
+
+    def additional_config(self, pkg: "Package"):
+        """The NixOS options that go with a package (an options.AdditionalConfig), or None."""
+        from . import options
+
+        if pkg.is_flatpak or is_library(pkg.attr):
+            return None
+        special = options.SPECIAL.get(pkg.attr, options.Special())
+        rows = self.db.execute("SELECT path, attr FROM option_modules").fetchall()
+        module = options.best_module([options.Module(r["path"], r["attr"]) for r in rows], pkg.attr, (pkg.attr, pkg.pname))
+        if module is None:
+            return None
+        found = self.db.execute(
+            f"SELECT path, value, description FROM options WHERE path LIKE ? ESCAPE '\\'"
+            f" OR path IN ({','.join('?' * len(special.also))})",
+            [_escape_like(module.path) + ".%", *special.also],
+        ).fetchall()
+        return options.build(module, [options.Option(r["path"], bool(r["value"]), r["description"]) for r in found], pkg.attr)
+
+    def attr_for(self, pname: str, version: str) -> str:
+        """The attribute of an installed package, from the name and version in its store path."""
+        rows = self.db.execute(
+            "SELECT attr, version FROM packages WHERE pname = ? COLLATE NOCASE AND library = 0"
+            " ORDER BY version = ? DESC, attr = ? DESC, instr(attr, '.') > 0, length(attr), attr LIMIT 1",
+            (pname, version, pname),
+        ).fetchall()
+        return rows[0]["attr"] if rows else ""
 
     def refresh_ratings(self, progress: ProgressCallback | None = None, url: str | None = None) -> int:
         """Download star ratings from ODRS. Failure only costs the stars."""
@@ -468,22 +529,36 @@ class Catalog:
 
     def rating(self, pkg: "Package"):
         """The ODRS rating for a package, from whichever of its ids has the most ratings."""
+        return self.ratings([pkg]).get(pkg.attr)
+
+    def ratings(self, packages: Iterable["Package"]) -> dict:
+        """The ratings of several packages, by attribute. Packages without one are left out."""
         from .odrs import MIN_RATINGS, Rating, candidate_keys
 
-        keys = candidate_keys(pkg.app_id, pkg.main_program, pkg.pname if not pkg.is_flatpak else "")
-        if not keys or not pkg.app_id:
-            return None  # only rate known desktop apps; CLI names collide too easily
+        # Only rate known desktop apps; CLI names collide too easily.
+        keys = {
+            pkg.attr: candidate_keys(pkg.app_id, pkg.main_program, pkg.pname if not pkg.is_flatpak else "")
+            for pkg in packages if pkg.app_id
+        }
+        wanted = sorted({key for candidates in keys.values() for key in candidates})
+        rows: dict[str, sqlite3.Row] = {}
         try:
-            rows = self.db.execute(
-                f"SELECT key, stars, total FROM ratings WHERE key IN ({','.join('?' * len(keys))})", keys
-            ).fetchall()
+            for i in range(0, len(wanted), 500):  # SQLite limits how many parameters one query takes
+                part = wanted[i:i + 500]
+                rows.update((r["key"], r) for r in self.db.execute(
+                    f"SELECT key, stars, total FROM ratings WHERE key IN ({','.join('?' * len(part))})", part))
         except sqlite3.DatabaseError:
-            return None
-        if not rows:
-            return None
-        best = max(rows, key=lambda r: r["total"])
-        rating = Rating(stars=json.loads(best["stars"]), total=best["total"])
-        return rating if sum(rating.stars) >= MIN_RATINGS else None
+            return {}
+        result = {}
+        for attr, candidates in keys.items():
+            found = [rows[key] for key in candidates if key in rows]
+            if not found:
+                continue
+            best = max(found, key=lambda r: r["total"])
+            rating = Rating(stars=json.loads(best["stars"]), total=best["total"])
+            if sum(rating.stars) >= MIN_RATINGS:
+                result[attr] = rating
+        return result
 
     def refresh_apps(self, progress: ProgressCallback | None = None, url: str | None = None) -> int:
         """Download Flathub's app catalogue and match it. Failure only costs icons."""
@@ -536,7 +611,7 @@ class Catalog:
         except sqlite3.DatabaseError:
             return 0
 
-    def in_category(self, key: str, limit: int = 500, flathub: bool = True) -> list[Package]:
+    def in_category(self, key: str, limit: int = 5000, flathub: bool = True) -> list[Package]:
         """Desktop apps in one of appstream.CATEGORIES, alphabetically."""
         return self._select(
             f"categories LIKE ? AND broken = 0 {'' if flathub else 'AND origin = ' + repr('nixpkgs')}", [f'%"{key}"%'],
@@ -570,9 +645,10 @@ class Catalog:
         return len(matches)
 
     def search(self, query: str, limit: int = 200, include_libraries: bool = False, flathub: bool = True) -> list[Package]:
-        """Find packages whose name, attribute or description contain every word of ``query``.
+        """Find packages whose name, attribute or description contain every word of ``query``,
+        or whose command is ``query`` (``rg`` finds ripgrep).
 
-        Results are ranked: exact name matches first, then names that start with
+        Results are ranked: exact name and command matches first, then names that start with
         the query, then names that contain it, then description matches. Top-level
         attributes (``firefox``) come before nested ones (``python3Packages.foo``).
         """
@@ -592,13 +668,15 @@ class Catalog:
         qe = _escape_like(q)
         rank = """
             CASE
-              WHEN lower(pname) = ? OR lower(attr) = ? OR lower(attr) LIKE ? ESCAPE '\\' OR lower(app_name) = ? THEN 0
+              WHEN lower(pname) = ? OR lower(attr) = ? OR lower(attr) LIKE ? ESCAPE '\\' OR lower(app_name) = ?
+                OR lower(main_program) = ? THEN 0
               WHEN lower(pname) LIKE ? ESCAPE '\\' OR lower(attr) LIKE ? ESCAPE '\\' THEN 1
               WHEN lower(pname) LIKE ? ESCAPE '\\' OR lower(attr) LIKE ? ESCAPE '\\' THEN 2
               ELSE 3
             END
         """
-        params_rank = [q, q, f"%.{qe}", q, f"{qe}%", f"{qe}%", f"%{qe}%", f"%{qe}%"]
+        params_rank = [q, q, f"%.{qe}", q, q, f"{qe}%", f"{qe}%", f"%{qe}%", f"%{qe}%"]
+        params = [*params, q]
         # For several words, prefer packages whose name contains more of them.
         words_in_name = " + ".join("(lower(attr) LIKE ? ESCAPE '\\')" for _ in words)
         params_rank += like
@@ -606,7 +684,7 @@ class Catalog:
         # Flathub-only apps follow nixpkgs packages of the same rank.
         filters = ("" if include_libraries else " AND library = 0") + ("" if flathub else " AND origin = 'nixpkgs'")
         return self._select(
-            f"{where}{filters}",
+            f"(({where}) OR lower(main_program) = ?){filters}",
             params + params_rank + [limit],
             f"ORDER BY {rank}, app_id IS NULL, origin = 'flathub', {words_in_name} DESC, instr(attr, '.') > 0, broken, length(attr), attr LIMIT ?",
         )
