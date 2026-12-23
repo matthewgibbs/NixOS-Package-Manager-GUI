@@ -101,3 +101,22 @@ class FlatpakBackend:
 
     def launch_command(self, attr: str) -> list[str]:
         return [self.flatpak, "run", app_id_of(attr)]
+
+    def preview(self, attr: str):
+        """The download and installed size of an app that isn't installed yet."""
+        from .preview import Preview, PreviewFailed
+
+        info = self._output("remote-info", "--user", "flathub", app_id_of(attr))
+        download, installed = parse_size(info, "Download"), parse_size(info, "Installed")
+        if not download:
+            raise PreviewFailed("Flatpak doesn’t say how big it is")
+        return Preview(download=download, unpacked=installed, fetched=[attr])
+
+
+_SIZE_UNITS = {"bytes": 1, "kB": 10**3, "MB": 10**6, "GB": 10**9}
+
+
+def parse_size(info: str, label: str) -> int:
+    """Read "Download: 85.2 MB" from ``flatpak remote-info`` (it puts a no-break space before the unit)."""
+    match = re.search(rf"^\s*{label}:\s*([\d.]+)\s*(bytes|kB|MB|GB)", info, re.M)
+    return int(float(match[1]) * _SIZE_UNITS[match[2]]) if match else 0

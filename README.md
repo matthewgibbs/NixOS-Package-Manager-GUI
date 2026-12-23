@@ -10,12 +10,13 @@ KDE Discover and GNOME Software. Built with Python, GTK 4 and libadwaita.
 - **Search all of nixpkgs.** The first time it runs, the app downloads the
   official package list for your NixOS channel (`packages.json.br` from
   channels.nixos.org, about 10 MB) and indexes it locally. After that, searching
-  more than 150,000 packages is instant and works offline.
+  more than 150,000 packages is instant and works offline. You can search by
+  command too: `rg` finds ripgrep. The list refreshes in the background once a day.
 - **Real app icons, screenshots and categories.** nixpkgs has no app metadata
   of its own, so the app borrows it from Flathub's public AppStream catalogue
   and matches about 1,650 desktop apps to their nixpkgs packages by name and
   homepage. The front page shows categories (Internet, Games, Graphics and so
-  on), and icons and screenshots download in the background and are cached.
+  on), best rated first, and icons and screenshots download in the background and are cached.
 - **See the details.** Description, version, license, homepage, maintainers,
   the nixpkgs source file, and a ready-to-copy `nix run` command to try it first.
   Unfree, insecure, broken and unsupported packages are clearly flagged.
@@ -28,13 +29,26 @@ KDE Discover and GNOME Software. Built with Python, GTK 4 and libadwaita.
 - **Manage what is installed.** The Installed page lists both, with remove
   buttons, "Update all" (`nix profile upgrade --all`) and "Update system".
   Packages with a newer version in the package list get an update badge and
-  their own Update button.
+  their own Update button. Packages from your own NixOS or Home Manager
+  configuration are listed too, for information.
 - **Watch progress.** Installs run one at a time in the background, with a
   percentage and download size read from Nix's machine-readable log
   (`--log-format internal-json`). The Activity button shows the full output.
 - **Try before you install.** "Try It" builds the package without adding it to
   any profile, then opens the app, or a terminal with the command on its PATH.
   Garbage collection removes it again later.
+- **Include additional config.** Some programs need more than their files on
+  NixOS. Steam wants `programs.steam.enable` for its libraries and firewall
+  ports, and Docker needs its service. Their pages offer those NixOS options as
+  switches, taken from NixOS's own option list, and write them to the same file
+  as system-wide packages. For Docker, Wireshark, VirtualBox and virt-manager it
+  can also add you to the group they need.
+- **Preview before you change anything.** Install and Update first show the
+  download size, the disk space needed and which versions change. You don't have
+  to wait for the preview, and Preferences can turn it off.
+- **Cancel.** Stop a running install or update from its page or from Activity.
+  A system rebuild can be cancelled until NixOS starts switching to the new
+  system.
 - **Install with Home Manager.** If `home-manager` is installed, packages can go
   into `~/.config/home-manager/nix-packages-gui.nix` (`home.packages`), followed
   by `home-manager switch`. A failed switch puts the old list back.
@@ -71,6 +85,10 @@ KDE Discover and GNOME Software. Built with Python, GTK 4 and libadwaita.
 | --- | --- |
 | ![Installed](docs/screenshots/installed.png) | ![History](docs/screenshots/history.png) |
 
+| Include additional config | Preview before installing |
+| --- | --- |
+| ![Additional config](docs/screenshots/additional-config.png) | ![Preview](docs/screenshots/preview.png) |
+
 | Ratings and reviews | Flathub apps nixpkgs lacks |
 | --- | --- |
 | ![Reviews](docs/screenshots/reviews.png) | ![Flatpak](docs/screenshots/flatpak.png) |
@@ -82,7 +100,9 @@ instead of icons and no categories; without ODRS there are simply no stars.
 
 Update badges compare your installed version with the downloaded package
 list. If your system follows an older nixpkgs than the list, "Update" can
-leave a package where it is until your system's nixpkgs moves on.
+leave a package where it is until your system's nixpkgs moves on. The app
+notices when that happens, says so, and stops offering that version until you
+update the system.
 
 ## Install
 
@@ -119,7 +139,8 @@ flake.
 ```nix
 # flake.nix
 {
-  inputs.nix-packages-gui.url = "github:matthewgibbs/nixos-package-manager-gui";
+  # Not "github:...": this repository uses SHA-256 git objects, which Nix can't read yet.
+  inputs.nix-packages-gui.url = "https://github.com/matthewgibbs/nixos-package-manager-gui/archive/main.tar.gz";
 
   outputs = { nixpkgs, nix-packages-gui, ... }: {
     nixosConfigurations.my-machine = nixpkgs.lib.nixosSystem {
@@ -145,7 +166,7 @@ programs.nix-packages-gui.updateNotifications.enable = true; # daily update chec
 ### Just try it
 
 ```sh
-nix run github:matthewgibbs/nixos-package-manager-gui
+nix run https://github.com/matthewgibbs/nixos-package-manager-gui/archive/main.tar.gz
 ```
 
 ## Setting up system-wide installs
@@ -186,6 +207,8 @@ Home Manager works the same way: import `./nix-packages-gui.nix` from your
 
 - **Install packages:** whether Install defaults to "Just for me", "Home Manager"
   or "System-wide". You can also choose on each package's page.
+- **Preview changes:** show the download size and version changes before
+  installing or updating.
 - **Show apps from Flathub:** list Flathub apps that nixpkgs doesn't have.
 - **NixOS configuration folder and flake host name**, and the **Home Manager
   folder**.
@@ -195,6 +218,8 @@ Home Manager works the same way: import `./nix-packages-gui.nix` from your
   follows your system's nixpkgs.
 - **Channel:** which package list to search. Empty means it matches your system
   (for example `nixos-25.11`, or `nixos-unstable`).
+- **Refresh automatically:** once a day, in the background, but not on a
+  metered connection.
 
 ## How it works
 
@@ -208,6 +233,10 @@ Home Manager works the same way: import `./nix-packages-gui.nix` from your
 | `src/nix_packages_gui/helper.py` | The small root helper run through `pkexec`: writes the module, rebuilds, rolls back on failure |
 | `src/nix_packages_gui/window.py` | The GTK 4 / libadwaita interface |
 | `src/nix_packages_gui/pages.py` | The History page, clean-up dialog, and ratings and reviews |
+| `src/nix_packages_gui/options.py` | Matches NixOS options to packages, for "Include additional config" |
+| `src/nix_packages_gui/inventory.py` | Lists packages from the user's own configuration |
+| `src/nix_packages_gui/preview.py` | Works out downloads and version changes with `--dry-run` |
+| `src/nix_packages_gui/dialogs.py` | The preview dialog and the additional config switches |
 | `src/nix_packages_gui/history.py` | Profile versions and system and Home Manager generations, garbage collection |
 | `src/nix_packages_gui/flatpak.py` | Installing, updating and removing Flatpak apps from Flathub |
 | `src/nix_packages_gui/odrs.py` | Ratings and reviews from odrs.gnome.org |
@@ -217,7 +246,9 @@ Home Manager works the same way: import `./nix-packages-gui.nix` from your
 
 Package names are checked against a strict pattern before they are written to
 a Nix file or passed to a command, so nothing else can be injected through the
-helper.
+helper. Additional config is limited to on/off options under `programs`,
+`services`, `virtualisation` and `hardware`, and to adding yourself to a short
+list of groups.
 
 ## Development
 
@@ -228,6 +259,8 @@ PYTHONPATH=src:$PYTHONPATH python -m nix_packages_gui
 nix build path:.              # builds the package and runs the tests
 ```
 
+Every pull request runs the tests and builds the package on GitHub Actions.
+
 ## License
 
-GPL-3.0-or-later
+GPL-3.0-or-later. See [LICENSE](LICENSE).

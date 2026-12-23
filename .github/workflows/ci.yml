@@ -1,0 +1,24 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # "path:" because Nix can't yet read SHA-256 git repositories.
+      - name: Run the tests
+        run: nix develop path:. -c python -m pytest -q
+      - name: Build the package
+        run: nix build path:. --print-build-logs
+      - name: Check the install script
+        run: nix run nixpkgs#shellcheck -- install.sh

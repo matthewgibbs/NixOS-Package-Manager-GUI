@@ -36,6 +36,13 @@ class Rating:
         n = sum(self.stars)
         return sum((i + 1) * c for i, c in enumerate(self.stars)) / n if n else 0.0
 
+    @property
+    def score(self) -> float:
+        """The average for sorting, pulled towards a middling 3.5 when there are few ratings,
+        so that three 5-star ratings don't beat a thousand that average 4.8."""
+        n = sum(self.stars)
+        return (self.average * n + 3.5 * 20) / (n + 20)
+
 
 @dataclass
 class Review:

@@ -30,6 +30,11 @@ class Settings:
     show_flathub: bool = True
     """Also list Flathub apps that nixpkgs doesn't have."""
 
+    auto_refresh: bool = True
+    """Refresh the package list by itself when it is more than a day old."""
+    preview: bool = True
+    """Show what will be downloaded and changed before installing or updating."""
+
     @classmethod
     def load(cls, path: Path | None = None) -> "Settings":
         path = path or config_path()
